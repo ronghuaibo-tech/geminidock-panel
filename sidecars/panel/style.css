@@ -1,0 +1,356 @@
+/* Gemini 客户端控制台 — panel styles
+ *
+ * Theming: the host injects its own design tokens (--background, --foreground,
+ * --muted, --muted-foreground, --border, --primary, --card, --error …) onto
+ * :root and forces inline body colours. Names like `--muted` collide with naive
+ * page stylesheets, so every internal variable in this file is `--gdp-*`
+ * prefixed and only the host tokens we explicitly map are consumed.
+ * A coherent light/dark fallback palette is selected by data-theme, which
+ * app.js derives from the injected tokens (or prefers-color-scheme).
+ */
+
+/* ---------- fallback palette (used when the host token is absent) ---------- */
+
+:root {
+  color-scheme: light;
+  --gdp-palette-page: #f3f4f7;
+  --gdp-palette-panel: #ffffff;
+  --gdp-palette-text: #0f172a;
+  --gdp-palette-muted: #64748b;
+  --gdp-palette-line: #e2e6ee;
+  --gdp-palette-accent: #4f46e5;
+  --gdp-palette-accent-contrast: #ffffff;
+  --gdp-palette-ok: #15803d;
+  --gdp-palette-warn: #b45309;
+  --gdp-palette-err: #b91c1c;
+  --gdp-palette-info: #1d4ed8;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --gdp-palette-page: #0b1220;
+  --gdp-palette-panel: #121b2f;
+  --gdp-palette-text: #e6eaf2;
+  --gdp-palette-muted: #98a4b8;
+  --gdp-palette-line: #22304a;
+  --gdp-palette-accent: #8f97ff;
+  --gdp-palette-accent-contrast: #0b1020;
+  --gdp-palette-ok: #4ade80;
+  --gdp-palette-warn: #fbbf24;
+  --gdp-palette-err: #f87171;
+  --gdp-palette-info: #93c5fd;
+}
+
+/* ---------- resolved tokens ---------- */
+
+:root {
+  /* Host tokens win when present; otherwise our theme-aware palette. */
+  --gdp-page: var(--background, var(--gdp-palette-page));
+  --gdp-panel: var(--card, var(--gdp-palette-panel));
+  --gdp-ink: var(--foreground, var(--gdp-palette-text));
+  --gdp-muted-fg: var(--muted-foreground, var(--gdp-palette-muted));
+  --gdp-line: var(--border, var(--gdp-palette-line));
+  --gdp-accent: var(--primary, var(--gdp-palette-accent));
+  --gdp-accent-contrast: var(--primary-foreground, var(--gdp-palette-accent-contrast));
+  --gdp-ok: var(--gdp-palette-ok);
+  --gdp-warn: var(--gdp-palette-warn);
+  --gdp-err: var(--error, var(--gdp-palette-err));
+  --gdp-info: var(--gdp-palette-info);
+
+  /* Derived tints — always relative to the resolved tokens above. */
+  --gdp-inset: color-mix(in srgb, var(--gdp-ink) 5%, transparent);
+  --gdp-hover: color-mix(in srgb, var(--gdp-ink) 8%, transparent);
+  --gdp-active: color-mix(in srgb, var(--gdp-ink) 12%, transparent);
+  --gdp-ok-bg: color-mix(in srgb, var(--gdp-ok) 14%, transparent);
+  --gdp-warn-bg: color-mix(in srgb, var(--gdp-warn) 16%, transparent);
+  --gdp-err-bg: color-mix(in srgb, var(--gdp-err) 14%, transparent);
+  --gdp-info-bg: color-mix(in srgb, var(--gdp-info) 14%, transparent);
+  --gdp-accent-bg: color-mix(in srgb, var(--gdp-accent) 14%, transparent);
+  --gdp-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 10px 28px -18px rgba(0, 0, 0, 0.28);
+}
+
+* { box-sizing: border-box; }
+
+/* Author display rules must never defeat the hidden attribute. */
+[hidden] { display: none !important; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  /* Override the preload's inline body colours with our coherent pair. */
+  background: var(--gdp-page) !important;
+  color: var(--gdp-ink) !important;
+  /* The preload also zeroes body padding inline; keep our page gutter. */
+  padding: 14px 14px 22px !important;
+  font-size: 13px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Segoe UI", Arial, sans-serif;
+}
+
+h1 { font-size: 15px; font-weight: 650; margin: 0; letter-spacing: 0.1px; }
+h2 { font-size: 13px; font-weight: 650; margin: 0; }
+h3 { font-size: 13px; font-weight: 650; margin: 0 0 8px; }
+p { margin: 0; }
+.muted { color: var(--gdp-muted-fg); }
+.hint { color: var(--gdp-muted-fg); font-size: 12px; line-height: 1.5; }
+.fineprint { color: var(--gdp-muted-fg); font-size: 11.5px; line-height: 1.5; margin-top: 8px; }
+.empty { color: var(--gdp-muted-fg); font-size: 12.5px; }
+
+/* ---------- layout ---------- */
+
+.topbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.topbar .titles { min-width: 0; flex: 1 1 auto; }
+.topbar .hint { margin-top: 3px; }
+.topbar .btn { flex: none; }
+
+.card {
+  background: var(--gdp-panel);
+  border: 1px solid var(--gdp-line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  box-shadow: var(--gdp-shadow);
+  min-width: 0;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.card-head .meta { color: var(--gdp-muted-fg); font-size: 12px; }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+.row + .row, .row + .hint, .row + p { margin-top: 10px; }
+.row.left { justify-content: flex-start; margin-top: 6px; flex-wrap: wrap; }
+.stack > * + * { margin-top: 8px; }
+.actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.actions.flush { margin-top: 0; }
+.fineprint.flush { margin-top: 0; }
+.field { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
+.field-label { font-weight: 600; }
+.divider { height: 1px; background: var(--gdp-line); margin: 10px 0; }
+
+/* ---------- header pill ---------- */
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px 2px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  flex: none;
+}
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pill.ok { color: var(--gdp-ok); background: var(--gdp-ok-bg); }
+.pill.err { color: var(--gdp-err); background: var(--gdp-err-bg); }
+.pill.muted { color: var(--gdp-muted-fg); background: var(--gdp-inset); }
+
+/* ---------- controls ---------- */
+
+.btn {
+  appearance: none;
+  white-space: nowrap;
+  border: 1px solid var(--gdp-line);
+  background: var(--gdp-panel);
+  color: var(--gdp-ink);
+  border-radius: 8px;
+  padding: 5px 11px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.btn:hover { background: var(--gdp-hover); border-color: color-mix(in srgb, var(--gdp-ink) 20%, var(--gdp-line)); }
+.btn:active { background: var(--gdp-active); }
+.btn:disabled { opacity: 0.55; cursor: default; }
+.btn.primary { background: var(--gdp-accent); color: var(--gdp-accent-contrast); border-color: transparent; }
+.btn.primary:hover { filter: brightness(1.05); }
+.btn.small { padding: 3px 9px; font-size: 12px; }
+.btn.danger { color: var(--gdp-err); border-color: color-mix(in srgb, var(--gdp-err) 35%, var(--gdp-line)); }
+
+.switch {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 22px;
+  padding: 0;
+  border-radius: 11px;
+  border: 1px solid var(--gdp-line);
+  background: var(--gdp-inset);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.switch .knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--gdp-muted-fg);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.switch[aria-checked="true"] { background: var(--gdp-accent); border-color: var(--gdp-accent); }
+.switch[aria-checked="true"] .knob { transform: translateX(16px); background: var(--gdp-accent-contrast); }
+.switch:disabled { opacity: 0.5; cursor: default; }
+
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--gdp-inset);
+  flex: none;
+}
+.seg button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--gdp-muted-fg);
+  padding: 4px 11px;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.seg button:hover { color: var(--gdp-ink); }
+.seg button[aria-checked="true"] { background: var(--gdp-panel); color: var(--gdp-accent); font-weight: 650; box-shadow: var(--gdp-shadow); }
+.seg button:disabled { opacity: 0.5; cursor: default; }
+
+/* ---------- badges ---------- */
+
+/* Short labels stay on one line; a badge wider than its container shrinks and
+ * wraps its text instead of overflowing the card (e.g. "结果文件不可读取（…）"). */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 17px;
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.badge.ok { color: var(--gdp-ok); background: var(--gdp-ok-bg); }
+.badge.warn { color: var(--gdp-warn); background: var(--gdp-warn-bg); }
+.badge.err { color: var(--gdp-err); background: var(--gdp-err-bg); }
+.badge.neutral { color: var(--gdp-muted-fg); background: var(--gdp-inset); }
+
+/* ---------- notices & dialog ---------- */
+
+.notice {
+  border-radius: 9px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.notice.error { color: var(--gdp-err); background: var(--gdp-err-bg); }
+.notice.info { color: var(--gdp-info); background: var(--gdp-info-bg); }
+
+.dialog {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--gdp-accent) 40%, var(--gdp-line));
+  background: var(--gdp-inset);
+}
+.risk-text {
+  margin: 0 0 10px;
+  white-space: pre-wrap;
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--gdp-ink);
+}
+
+/* ---------- task card ---------- */
+
+.kv { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 6px 8px; margin: 0; }
+.kv dt { color: var(--gdp-muted-fg); font-size: 12px; padding-top: 1px; white-space: nowrap; }
+.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.kv .inline { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; font-weight: 600; letter-spacing: 0.2px; overflow-wrap: anywhere; }
+.nowrap { white-space: nowrap; }
+
+.preview {
+  margin: 10px 0 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--gdp-line);
+  background: var(--gdp-inset);
+  color: var(--gdp-ink);
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+}
+.preview-label { margin: 12px 0 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.preview-label .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--gdp-muted-fg); }
+
+/* ---------- lists ---------- */
+
+.list { list-style: none; margin: 0; padding: 0; }
+.list li { padding: 7px 6px; margin: 0 -6px; border-radius: 8px; }
+.list li + li { border-top: 1px solid var(--gdp-line); border-top-left-radius: 0; border-top-right-radius: 0; }
+.list li.clickable { cursor: pointer; }
+.list li.clickable:hover { background: var(--gdp-hover); }
+
+/* Line 1: id · state · time (right-aligned, wraps if the pane is very narrow).
+ * Line 2: error summary / model, ellipsised. */
+.recent-item { display: flex; flex-direction: column; gap: 3px; }
+.recent-item .line1 { display: flex; align-items: center; gap: 4px 8px; min-width: 0; flex-wrap: wrap; }
+.recent-item .id { white-space: nowrap; }
+.recent-item .when { color: var(--gdp-muted-fg); font-size: 12px; white-space: nowrap; margin-left: auto; }
+.recent-item .what { color: var(--gdp-muted-fg); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+
+.diag-item { display: block; }
+.diag-item .head { display: flex; align-items: center; gap: 6px 8px; flex-wrap: wrap; }
+.diag-item .head .label { font-weight: 600; }
+.diag-item .head .ms { color: var(--gdp-muted-fg); font-size: 11.5px; margin-left: auto; }
+.diag-item .summary { margin-top: 3px; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diag-item .side { margin-top: 3px; color: var(--gdp-muted-fg); font-size: 11.5px; overflow-wrap: anywhere; }
+.diag-item .detail { margin-top: 2px; color: var(--gdp-muted-fg); font-size: 11.5px; overflow-wrap: anywhere; }
+
+/* ---------- toast ---------- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: 92vw;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--gdp-ink);
+  color: var(--gdp-page);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 10px 30px -12px rgba(0, 0, 0, 0.45);
+}

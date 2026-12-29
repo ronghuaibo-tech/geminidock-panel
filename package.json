@@ -1,0 +1,22 @@
+{
+  "name": "geminidock-panel",
+  "version": "0.1.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity plugin: read-only GeminiDock status panel, delegation-hint settings (SessionStart hook), and manual environment diagnostics.",
+  "homepage": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ronghuaibo-tech/geminidock-panel.git"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "validate": "agy plugin validate . --strict",
+    "m0:report": "node scripts/m0-report.mjs",
+    "pack": "node scripts/pack-release.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,337 @@
+/**
+ * Integration test against the real sidecar_sdk, started exactly the way the
+ * Antigravity host starts it (`node --import …/register_loader.js server.mjs`)
+ * with fake host environment variables and a throw-away HOME.
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import fs from "node:fs/promises";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { makeStateDir, largeResult } from "./helpers.mjs";
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SERVER = path.join(PLUGIN_ROOT, "sidecars", "panel", "server.mjs");
+const SDK_LOADER = path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "register_loader.js");
+const SDK_AVAILABLE = existsSync(SDK_LOADER);
+const SKIP_NO_SDK = SDK_AVAILABLE ? false : "sidecar_sdk not installed (bundled with the Antigravity App on macOS)";
+const TOKEN = "ui-token-for-tests";
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function startServer(env) {
+  const child = spawn(process.execPath, ["--import", `file://${SDK_LOADER}`, SERVER], {
+    env: { PATH: process.env.PATH, LANG: "en_US.UTF-8", ...env },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (c) => (stdout += c));
+  child.stderr.on("data", (c) => (stderr += c));
+  const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+  return {
+    child,
+    exited,
+    get stdout() {
+      return stdout;
+    },
+    get stderr() {
+      return stderr;
+    },
+    async waitReady(timeoutMs = 10_000) {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        if (stdout.includes("sidecar ready")) return;
+        if (child.exitCode !== null) throw new Error(`server exited early: ${stderr}`);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error(`server not ready: ${stderr}`);
+    }
+  };
+}
+
+function baseEnv(overrides) {
+  return {
+    HOME: overrides.home,
+    TMPDIR: overrides.home,
+    PLUGIN_DATA: path.join(overrides.home, "plugin_data", "geminidock-panel"),
+    GEMINI_APP_RUN_STATE_DIR: overrides.stateDir,
+    ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1",
+    ANTIGRAVITY_CSRF_TOKEN: "csrf-not-used-for-ui",
+    ANTIGRAVITY_SIDECAR_WEB_PORT: String(overrides.port),
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: TOKEN
+  };
+}
+
+async function post(port, route, body, { token = TOKEN, headers = {} } = {}) {
+  const h = { "Content-Type": "application/json", ...headers };
+  if (token) h["X-Sidecar-Token"] = token;
+  const res = await fetch(`http://127.0.0.1:${port}${route}`, { method: "POST", headers: h, body: typeof body === "string" ? body : JSON.stringify(body ?? {}) });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not json */
+  }
+  return { status: res.status, text, json, headers: res.headers };
+}
+
+/** Chunked upload without Content-Length: exercises the streaming body guard. */
+function postChunked(port, route, chunk, count) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, path: route, method: "POST", headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked", "X-Sidecar-Token": TOKEN } },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => (data += c));
+        res.on("end", () => resolve({ status: res.statusCode, body: data }));
+      }
+    );
+    req.on("error", (e) => resolve({ error: e.code || "error" }));
+    for (let i = 0; i < count; i += 1) req.write(chunk);
+    req.end();
+  });
+}
+
+test("missing ANTIGRAVITY_SIDECAR_UI_TOKEN → exits 1 without serving", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
+  const port = await freePort();
+  try {
+    const env = baseEnv({ home, port, stateDir: path.join(home, "state") });
+    delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    const proc = startServer(env);
+    const { code } = await Promise.race([proc.exited, new Promise((r) => setTimeout(() => r({ code: "timeout" }), 8000))]);
+    assert.equal(code, 1);
+    assert.match(proc.stderr, /ANTIGRAVITY_SIDECAR_UI_TOKEN/);
+    assert.ok(!proc.stdout.includes("sidecar ready"));
+  } finally {
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, settings, diagnostics, shutdown", { skip: SKIP_NO_SDK }, async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
+  const fx = await makeStateDir({
+    tasks: [
+      { id: "20261229-112028", result: "状态: ok\n完成\nDONE\n", mtime: 1798514470 },
+      { id: "20261229-111453", pid: 9507, status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null, mtime: 1798514170 }
+    ],
+    pool: { conversations: { a: { status: "idle", busy_pid: 0 }, b: { status: "busy", busy_pid: 7 } } }
+  });
+  const port = await freePort();
+  const proc = startServer(baseEnv({ home, port, stateDir: fx.stateDir }));
+  try {
+    await proc.waitReady();
+
+    await t.test("unauthenticated POST is rejected", async () => {
+      const r = await post(port, "/api/state", {}, { token: null });
+      assert.equal(r.status, 401);
+    });
+
+    await t.test("wrong token is rejected", async () => {
+      const r = await post(port, "/api/state", {}, { token: "nope" });
+      assert.equal(r.status, 401);
+    });
+
+    await t.test("data routes are POST-only (GET → 405)", async () => {
+      const r = await fetch(`http://127.0.0.1:${port}/api/state`);
+      assert.equal(r.status, 405);
+    });
+
+    await t.test("GET / serves the static page with CSP and no data", async () => {
+      const r = await fetch(`http://127.0.0.1:${port}/`);
+      assert.equal(r.status, 200);
+      assert.match(r.headers.get("content-type"), /text\/html/);
+      const csp = r.headers.get("content-security-policy");
+      assert.match(csp, /default-src 'self'/);
+      assert.ok(!/frame-ancestors/.test(csp), "host embeds the panel in an iframe; frame-ancestors would blank it");
+      assert.equal(r.headers.get("cache-control"), "no-store, max-age=0");
+      const html = await r.text();
+      assert.ok(html.includes("Gemini 客户端控制台"));
+      assert.ok(html.includes('<script src="/preload.js"></script>'), "SDK preload is included explicitly");
+      assert.ok(!/src="\/app\.js"/.test(html) && !/href="\/style\.css"/.test(html), "page is self-contained");
+      const nonceMatch = /script-src 'self' 'nonce-([^']+)'/.exec(csp);
+      assert.ok(nonceMatch, "CSP carries a script nonce");
+      assert.ok(html.includes(`<script nonce="${nonceMatch[1]}">`), "inline script carries the CSP nonce");
+      assert.ok(!html.includes("<!--APP_"), "all template markers are replaced");
+      assert.ok(!html.includes("SECRET"));
+      assert.ok(!html.includes(fx.root));
+    });
+
+    await t.test("static JS/CSS are served with correct types", async () => {
+      const js = await fetch(`http://127.0.0.1:${port}/app.js`);
+      assert.equal(js.status, 200);
+      assert.match(js.headers.get("content-type"), /javascript/);
+      const css = await fetch(`http://127.0.0.1:${port}/style.css`);
+      assert.equal(css.status, 200);
+      assert.match(css.headers.get("content-type"), /text\/css/);
+    });
+
+    await t.test("/api/state returns the whitelisted snapshot", async () => {
+      const r = await post(port, "/api/state", {});
+      assert.equal(r.status, 200);
+      const s = r.json;
+      assert.equal(s.connection, "ok");
+      assert.equal(s.plugin.name, "geminidock-panel");
+      assert.equal(s.currentTask.taskId, "20261229-112028");
+      assert.equal(s.currentTask.displayState, "finished");
+      assert.equal(s.currentTask.resultPreview, "状态: ok\n完成\nDONE");
+      assert.equal(s.recentTasks.length, 1);
+      assert.equal(s.recentTasks[0].resultPreview, null, "list items carry no preview");
+      assert.equal(s.settings.readable, true);
+      assert.equal(s.settings.settings.autoDelegateHint, false);
+      // M0-5 result: the App surface is verified, other surfaces are not.
+      assert.equal(s.hookScope.status, "verified");
+      assert.deepEqual(s.hookScope.verified, [{ surface: "app", sessionKinds: ["*"] }]);
+      assert.equal(s.pool.poolRegistered, 2);
+      assert.equal(s.pool.poolBusy, 1);
+      assert.equal(s.lastDiagnostic, null);
+      const serialized = r.text;
+      for (const secret of ["SECRET-PROMPT", "c_SECRETCONV", fx.root, fx.projectDir, "/Users/demo", "brief_copy", "conv_id"]) {
+        assert.ok(!serialized.includes(secret), `leaked ${secret}`);
+      }
+
+      // Conversation-scoped view: only tasks of the panel's workspace.
+      const scoped = await post(port, "/api/state", { workspaces: [fx.projectDir] });
+      assert.equal(scoped.status, 200);
+      assert.equal(scoped.json.workspaceScoped, true);
+      assert.equal(scoped.json.currentTask.taskId, "20261229-112028");
+      const other = await post(port, "/api/state", { workspaces: ["/tmp/not-a-real-workspace-xyz"] });
+      assert.equal(other.json.workspaceScoped, true);
+      assert.equal(other.json.currentTask, null);
+      assert.deepEqual(other.json.recentTasks, []);
+    });
+
+    await t.test("inspect validates ids and returns 404 for unknown tasks", async () => {
+      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "../../x" })).status, 400);
+      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20261229-112028-10342" })).status, 400);
+      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20261229-999999" })).status, 404);
+      const ok = await post(port, "/api/tasks/inspect", { taskId: "20261229-111453" });
+      assert.equal(ok.status, 200);
+      assert.equal(ok.json.task.displayState, "failed");
+      assert.ok(!ok.text.includes("/Users/demo"));
+    });
+
+    await t.test("settings: unknown fields, invalid model and missing acknowledgement are rejected", async () => {
+      assert.equal((await post(port, "/api/settings", { nope: 1 })).json.error, "unknown_field");
+      assert.equal((await post(port, "/api/settings", { requestedModel: "Magpie" })).json.error, "invalid_model");
+      assert.equal((await post(port, "/api/settings", { autoDelegateHint: true })).json.error, "risk_ack_required");
+    });
+
+    await t.test("settings: valid patch persists to PLUGIN_DATA and is echoed back", async () => {
+      const r = await post(port, "/api/settings", { requestedModel: "Neon", acknowledgeRisk: true, autoDelegateHint: true });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.settings.settings.autoDelegateHint, true);
+      assert.equal(r.json.settings.settings.requestedModel, "Neon");
+      assert.equal(r.json.settings.riskAcknowledged, true);
+      const onDisk = JSON.parse(await fs.readFile(path.join(home, "plugin_data", "geminidock-panel", "settings.json"), "utf8"));
+      assert.equal(onDisk.autoDelegateHint, true);
+      assert.equal(onDisk.schemaVersion, 1);
+      const again = await post(port, "/api/state", {});
+      assert.equal(again.json.settings.settings.requestedModel, "Neon");
+    });
+
+    await t.test("oversized bodies are refused (Content-Length and chunked)", async () => {
+      const big = JSON.stringify({ pad: "x".repeat(70 * 1024) });
+      const r = await post(port, "/api/state", big);
+      assert.equal(r.status, 413);
+      const chunked = await postChunked(port, "/api/state", "y".repeat(16 * 1024), 6);
+      assert.ok(chunked.status === 413 || chunked.error, `expected 413 or socket error, got ${JSON.stringify(chunked)}`);
+    });
+
+    await t.test("malformed JSON is rejected without leaking paths", async () => {
+      const r = await post(port, "/api/state", "{not json");
+      assert.ok(r.status >= 400);
+      assert.ok(!r.text.includes(home));
+    });
+
+    await t.test("SDK agentapi routes are disabled", async () => {
+      for (const route of ["/_sidecar/send-message", "/_sidecar/new-conversation", "/_sidecar/get-conversation-metadata"]) {
+        const r = await post(port, route, { conversationId: "x", message: "hi" });
+        assert.equal(r.status, 403, route);
+        assert.equal(r.json.error, "disabled_by_plugin");
+      }
+    });
+
+    await t.test("health-check runs once, on demand, and skips CLI items when the CLI is absent", async () => {
+      const r = await post(port, "/api/health-check", {});
+      assert.equal(r.status, 200);
+      const ids = r.json.items.map((i) => i.id);
+      assert.ok(ids.includes("identity_permissions"));
+      assert.ok(ids.includes("mcp_config"));
+      assert.ok(ids.includes("cli_present"));
+      assert.ok(ids.includes("gemini_running"));
+      assert.ok(!ids.includes("cli_check"));
+      assert.ok(!ids.includes("cli_read_model"));
+      for (const item of r.json.items) {
+        assert.ok(typeof item.elapsedMs === "number");
+        assert.ok(Array.isArray(item.sideEffects));
+        assert.ok(!JSON.stringify(item).includes(home), "diagnostic output must not include tmp paths");
+      }
+      const state = await post(port, "/api/state", {});
+      assert.ok(state.json.lastDiagnostic && Array.isArray(state.json.lastDiagnostic.items));
+    });
+
+    await t.test("prepare-pool validates input and reports a missing CLI without running anything", async () => {
+      assert.equal((await post(port, "/api/prepare-pool", { dir: "relative/dir" })).status, 400);
+      const noConfirm = await post(port, "/api/prepare-pool", { dir: home });
+      assert.equal(noConfirm.status, 400);
+      assert.equal(noConfirm.json.error, "confirm_required");
+      const r = await post(port, "/api/prepare-pool", { dir: home, confirm: true });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.ok, false);
+      assert.equal(r.json.error, "cli_not_found");
+      assert.ok(Array.isArray(r.json.sideEffects) && r.json.sideEffects.length === 1);
+    });
+
+    await t.test("server survives a burst of polls", async () => {
+      const results = await Promise.all(Array.from({ length: 20 }, () => post(port, "/api/state", {})));
+      assert.ok(results.every((r) => r.status === 200));
+    });
+
+    await t.test("SIGTERM shuts down cleanly with exit 0", async () => {
+      proc.child.kill("SIGTERM");
+      const { code } = await Promise.race([proc.exited, new Promise((r) => setTimeout(() => r({ code: "timeout" }), 5000))]);
+      assert.equal(code, 0);
+    });
+  } finally {
+    if (proc.child.exitCode === null) proc.child.kill("SIGKILL");
+    await fx.cleanup();
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
+test("large result files are previewed from the tail through the API", { skip: SKIP_NO_SDK }, async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
+  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: largeResult({ lines: 4000 }) }] });
+  const port = await freePort();
+  const proc = startServer(baseEnv({ home, port, stateDir: fx.stateDir }));
+  try {
+    await proc.waitReady();
+    const r = await post(port, "/api/tasks/inspect", { taskId: "20261229-112028" });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.task.resultPreviewTruncated, true);
+    assert.ok(Buffer.byteLength(r.json.task.resultPreview) <= 8192);
+    assert.equal(r.json.task.doneMarkerObserved, true);
+  } finally {
+    proc.child.kill("SIGKILL");
+    await proc.exited;
+    await fx.cleanup();
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});

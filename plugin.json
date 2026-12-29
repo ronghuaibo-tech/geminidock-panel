@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "geminidock-panel",
+  "displayName": "Gemini 客户端控制台",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "GeminiDock 本地状态只读面板：查看最近任务与结果尾部预览、设置默认请求模型（Neon/Helium）与「自动委派提示」（仅向已验证的 SessionStart 会话注入提示，不阻止直接调用 gemini-app MCP）、手动运行环境诊断。不派发/取消任务、不做后台 AX 轮询、不读取思维链。",
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "repository": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "author": {
+    "name": "ronghuaibo-tech",
+    "url": "https://github.com/ronghuaibo-tech"
+  },
+  "keywords": [
+    "antigravity",
+    "geminidock",
+    "gemini",
+    "sidecar",
+    "hooks",
+    "panel",
+    "delegation"
+  ],
+  "suggestedPrompts": [
+    "打开 Gemini 客户端控制台，查看 GeminiDock 最近任务状态",
+    "把 GeminiDock 默认请求模型切换为 Helium，并说明自动委派提示的生效范围"
+  ]
+}
