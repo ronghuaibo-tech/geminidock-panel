@@ -33,8 +33,9 @@ function freePort() {
   });
 }
 
-function startServer(env) {
-  const child = spawn(process.execPath, ["--import", `file://${SDK_LOADER}`, SERVER], {
+function startServer(env, { withLoader = true } = {}) {
+  const args = withLoader ? ["--import", `file://${SDK_LOADER}`, SERVER] : [SERVER];
+  const child = spawn(process.execPath, args, {
     env: { PATH: process.env.PATH, LANG: "en_US.UTF-8", ...env },
     stdio: ["ignore", "pipe", "pipe"]
   });
@@ -114,7 +115,9 @@ test("missing ANTIGRAVITY_SIDECAR_UI_TOKEN → exits 1 without serving", async (
   try {
     const env = baseEnv({ home, port, stateDir: path.join(home, "state") });
     delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
-    const proc = startServer(env);
+    // The env gate runs before the SDK is ever imported, so this test does not
+    // need the host's sidecar_sdk (keeps it runnable in CI).
+    const proc = startServer(env, { withLoader: false });
     const { code } = await Promise.race([proc.exited, new Promise((r) => setTimeout(() => r({ code: "timeout" }), 8000))]);
     assert.equal(code, 1);
     assert.match(proc.stderr, /ANTIGRAVITY_SIDECAR_UI_TOKEN/);
