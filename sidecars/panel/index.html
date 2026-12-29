@@ -90,6 +90,7 @@
         <p class="hint" id="pool-line">池：未知</p>
         <p class="hint" id="mcp-line">GeminiDock MCP：未知</p>
         <p class="hint" id="hook-last-line">Hook 观察：尚无记录</p>
+        <p class="hint" id="account-line">Gemini.app 账号：未知</p>
       </div>
       <div class="actions">
         <button id="btn-diag" class="btn" type="button">运行环境诊断</button>
@@ -102,6 +103,12 @@
         <span class="fineprint flush">调用 gemini-app-run prepare-pool：可能短暂唤起/操作 Gemini.app，为该目录占用一个空闲会话槽位（按目录一次即可，之后派发自动复用）。</span>
       </div>
       <div id="prepare-result" class="notice info" hidden></div>
+      <div class="divider"></div>
+      <div class="actions">
+        <button id="btn-account" class="btn" type="button">检测账号并重建槽位</button>
+        <span class="fineprint flush">检测到 Gemini.app 切换账号时（自动路径）会备份并清理旧账号的空闲槽位，再为当前工作区重建槽位；此按钮可手动强制重建本工作区槽位（可能短暂唤起/操作 Gemini.app）。</span>
+      </div>
+      <div id="account-result" class="notice info" hidden></div>
     </section>
 
     <section class="card" id="card-recent" aria-labelledby="h-recent">

@@ -27,6 +27,8 @@ hooks/pre-invocation.mjs       PreInvocation Hook：每轮用户消息前注入�
 lib/*.mjs                      共享纯模块（设置 / 状态读取 / 宿主识别 / Hook 范围 / 诊断）
 lib/workspaces.mjs             工作区路径匹配（会话级「当前任务」过滤 / 自动建槽判断）
 lib/auto-prepare.mjs           会话工作区无空闲槽位时后台自动 prepare-pool（10 分钟冷却）
+lib/account-config.mjs         读取 Gemini.app 当前账号别名（account_config protobuf 字段 4）
+lib/account.mjs                账号切换检测：备份清理旧账号槽位并触发重建
 test/*.test.mjs                node:test（含对真实 sidecar_sdk 的集成测试）
 scripts/m0-report.mjs          汇总 Hook 观察日志，产出 M0-5 证据
 docs/设计说明-v0.3.md          设计方案（已脱敏）
@@ -42,7 +44,7 @@ scripts/pack-release.mjs       打包 dist/geminidock-panel-<version>.zip
 git clone https://github.com/ronghuaibo-tech/geminidock-panel.git ~/.gemini/config/plugins/geminidock-panel
 
 cd ~/.gemini/config/plugins/geminidock-panel
-npm test                               # 63 项测试（macOS 上含 sidecar_sdk 集成测试；CI 自动跳过）
+npm test                               # 68 项测试（macOS 上含 sidecar_sdk 集成测试；CI 自动跳过）
 agy plugin validate . --strict         # 官方校验
 agy plugin enable geminidock-panel
 ```
@@ -57,6 +59,7 @@ agy plugin enable geminidock-panel
 - **自动委派提示**：开关只控制是否注入提示；首次开启必须确认风险说明（记录版本与时间，可撤回；撤回会同时关闭提示）。
 - **自动触发**：SessionStart 注入「默认委派」完整提示；PreInvocation 在每个用户回合前注入一句简短提醒（含已存在的 App 会话，从下一条用户消息起生效）。默认委派覆盖「读取/浏览/整理项目文件、编写或修改文件、调研、排查」（含「看一下/列一下/找一下」这类请求）；用户当次说「不要委派 / 本地直接做」仍可覆盖；纯闲聊/不涉及项目文件的简单问答不委派。
 - **自动建槽**：SessionStart / PreInvocation 在注入提示时检查当前会话工作区：若 `conv_pool.json` 里该工作区没有空闲槽位，后台自动 `gemini-app-run prepare-pool --dir <工作区>`（不阻塞 Hook，10 分钟冷却，日志 `PLUGIN_DATA/auto-prepare.log`）。Gemini.app 休眠时可能失败，Agent 遇到 exit 13 时仍会按提示重试一次。
+- **账号切换检测**：Hook 每次注入时读取 Gemini.app 当前账号（`account_config` 的 `active_user_alias`）与上次记录（`PLUGIN_DATA/account-state.json`）比对；**发现换号**则备份并清理 `conv_pool.json` 里旧账号的空闲槽位（忙碌中保留），再自动为当前工作区 `prepare-pool` 重建。面板「环境」显示 `Gemini.app 账号：userN`（检测到切换会标注），并提供「**检测账号并重建槽位**」手动按钮（先清本工作区槽位再同步 prepare-pool，显示账号/清理数量/耗时结果）。换号后也需在新账号下关联过的目录才能建槽成功。
 - **默认请求模型**：`Neon | Helium`，作为提示中的 `model` 参数。
 - **Hook 注入范围**：M0-5 完成前显示「待 M0 验证」，此时 Hook 对任何会话都只记录观察、不注入。
 - **当前任务 / 最近任务**：**按当前会话的工作区过滤**（面板把 `window.sidecar.getWorkspaceUris()` 传给 `/api/state`），不会把 A 会话的任务显示到 B 会话；`status`、`app_state` 未知枚举按原值显示并标注「未知」；`DONE`、Gemini 自报状态（`状态: ok|partial|blocked`）与「自动自检降级」标记分开显示，均不代表外部验收通过。

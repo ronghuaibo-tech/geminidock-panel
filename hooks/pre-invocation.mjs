@@ -15,7 +15,7 @@
  */
 import { fileURLToPath } from "node:url";
 import os from "node:os";
-import { maybeAutoPrepare } from "../lib/auto-prepare.mjs";
+import { syncAccount } from "../lib/account.mjs";
 import {
   detectHostSurface,
   detectSessionKind,
@@ -73,13 +73,14 @@ export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
     try {
       const workspaces = normalizeWorkspacePaths(payload.workspacePaths ?? payload.workspace_paths);
       if (workspaces.length > 0) {
-        const autoPrepare = deps.autoPrepare ?? maybeAutoPrepare;
-        await autoPrepare({
+        const sync = deps.syncAccount ?? syncAccount;
+        await sync({
           dataDir,
           stateDir: resolveGeminiDockStateDir(env),
           workspaces,
           home: deps.home ?? os.homedir(),
-          env
+          env,
+          ...(deps.autoPrepare ? { prepare: deps.autoPrepare } : {})
         });
       }
     } catch {

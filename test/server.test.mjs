@@ -302,6 +302,38 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       assert.ok(Array.isArray(r.json.sideEffects) && r.json.sideEffects.length === 1);
     });
 
+    await t.test("account sync: detects an alias switch, resets stale idle slots, and tries to rebuild", async () => {
+      const initial = await post(port, "/api/state", {});
+      assert.equal(initial.json.account.alias, null, "no account_config in the temp HOME");
+
+      const cfgDir = path.join(home, "Library", "Application Support", "com.google.GeminiMacOS");
+      await fs.mkdir(cfgDir, { recursive: true });
+      const cfg = path.join(cfgDir, "account_config");
+      await fs.writeFile(cfg, Buffer.from([0x22, 0x05, ...Buffer.from("user1")]));
+      const s1 = await post(port, "/api/state", {});
+      assert.equal(s1.json.account.alias, "user1");
+      assert.equal(s1.json.account.changed, false);
+
+      const sync1 = await post(port, "/api/account/sync", { workspaces: [fx.projectDir], rebuild: false });
+      assert.equal(sync1.status, 200);
+      assert.equal(sync1.json.alias, "user1");
+      assert.equal(sync1.json.changed, false);
+      assert.ok(sync1.json.prepared && sync1.json.prepared.needed === true && sync1.json.prepared.error === "cli_not_found");
+
+      await fs.writeFile(cfg, Buffer.from([0x22, 0x05, ...Buffer.from("user2")]));
+      const s2 = await post(port, "/api/state", {});
+      assert.equal(s2.json.account.alias, "user2");
+      assert.equal(s2.json.account.previousAlias, "user1");
+      assert.equal(s2.json.account.changed, true);
+
+      const sync2 = await post(port, "/api/account/sync", { workspaces: [fx.projectDir], rebuild: false });
+      assert.equal(sync2.json.changed, true);
+      assert.equal(sync2.json.previousAlias, "user1");
+      assert.equal(sync2.json.poolReset.reset, true);
+      assert.ok(sync2.json.poolReset.removed >= 1);
+      assert.ok(Array.isArray(sync2.json.sideEffects));
+    });
+
     await t.test("server survives a burst of polls", async () => {
       const results = await Promise.all(Array.from({ length: 20 }, () => post(port, "/api/state", {})));
       assert.ok(results.every((r) => r.status === 200));

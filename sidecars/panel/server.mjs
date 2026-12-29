@@ -18,6 +18,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { prepareWorkspaceSlotSync, readAccountState, syncAccount } from "../../lib/account.mjs";
+import { readActiveAccountAlias } from "../../lib/account-config.mjs";
 import { preparePoolSlot, runDiagnostics, mcpConfigPath } from "../../lib/diagnostics.mjs";
 import { describeHookScope, readObservations, HOOK_SCOPE } from "../../lib/hook-scope.mjs";
 import { nonEmptyString, readJsonFileSafe, resolveGeminiDockStateDir, resolvePluginDataDir, sameMeta, statMeta } from "../../lib/paths.mjs";
@@ -232,12 +234,14 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
   return {
     "/api/state": wrap(Response, async (data) => {
       const workspaces = normalizeWorkspacePaths(data.workspaces);
-      const [settingsRes, tasksRes, pool, observations, mcp] = await Promise.all([
+      const [settingsRes, tasksRes, pool, observations, mcp, accountAlias, accountState] = await Promise.all([
         loadSettings(dataDir),
         reader.readRecentTasks({ limit: RECENT_TASK_LIMIT, withPreview: true, workspaces }),
         reader.readPool(),
         readObservations(dataDir, { limit: 5 }),
-        readMcp()
+        readMcp(),
+        readActiveAccountAlias({ home, env: process.env }),
+        readAccountState(dataDir)
       ]);
       const [current, ...rest] = tasksRes.tasks;
       return {
@@ -258,6 +262,11 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
         currentTask: current ?? null,
         recentTasks: rest.map(stripPreview),
         pool,
+        account: {
+          alias: accountAlias,
+          previousAlias: nonEmptyString(accountState.alias) || null,
+          changed: Boolean(accountAlias && nonEmptyString(accountState.alias) && accountAlias !== nonEmptyString(accountState.alias))
+        },
         geminiDockMcp: mcp,
         lastDiagnostic: memory.lastDiagnostic,
         limits: { resultPreviewMaxBytes: RESULT_MAX_BYTES, resultPreviewMaxLines: RESULT_MAX_LINES }
@@ -311,6 +320,30 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
         ...res,
         sideEffects: [
           "调用 gemini-app-run prepare-pool：通过辅助功能操作 Gemini.app 并预建一个空闲会话槽位（可能短暂唤起/切换 Gemini.app 窗口）。"
+        ]
+      };
+    }),
+
+    "/api/account/sync": wrap(Response, async (data) => {
+      const workspaces = normalizeWorkspacePaths(data.workspaces);
+      const rebuild = data.rebuild === true;
+      const res = await syncAccount({
+        dataDir,
+        stateDir,
+        workspaces,
+        home,
+        env: process.env,
+        forceReset: rebuild,
+        onlyWorkspaces: workspaces,
+        prepare: prepareWorkspaceSlotSync,
+        now: () => Date.now()
+      });
+      return {
+        schemaVersion: 1,
+        observedAt: new Date().toISOString(),
+        ...res,
+        sideEffects: [
+          "检测 Gemini.app 当前账号；发现切换或手动重建时，先备份并清理旧账号的空闲会话槽位，再调用 gemini-app-run prepare-pool 重建（可能短暂唤起/操作 Gemini.app）。"
         ]
       };
     })

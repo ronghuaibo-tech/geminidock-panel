@@ -43,10 +43,13 @@
     poolLine: $("pool-line"),
     mcpLine: $("mcp-line"),
     hookLast: $("hook-last-line"),
+    accountLine: $("account-line"),
     diag: $("btn-diag"),
     diagList: $("diag-list"),
     prepare: $("btn-prepare"),
     prepareResult: $("prepare-result"),
+    account: $("btn-account"),
+    accountResult: $("account-result"),
     recentMeta: $("recent-meta"),
     recentList: $("recent-list"),
     toast: $("toast")
@@ -470,6 +473,12 @@
 
   function renderEnv(s) {
     const p = s.pool || {};
+    const acc = s.account || {};
+    if (acc.alias) {
+      els.accountLine.textContent = `Gemini.app 账号：${acc.alias}${acc.changed ? `（上次记录 ${acc.previousAlias}，检测到切换，下一条消息时自动清理旧槽位并重建）` : acc.previousAlias ? `（上次记录 ${acc.previousAlias}）` : ""}`;
+    } else {
+      els.accountLine.textContent = "Gemini.app 账号：未知（未读取到 account_config；换号检测跳过）";
+    }
     els.poolLine.textContent = `会话池：登记槽位 ${p.poolRegistered ?? "未知"} · 元数据标记占用 ${p.poolBusy ?? "未知"} · 可候选数量未知（未调用 AX 验证）`;
     els.mcpLine.textContent = `GeminiDock MCP：${s.geminiDockMcp ? s.geminiDockMcp.note : "未知"}`;
     const last = s.hook && s.hook.lastObservation;
@@ -689,6 +698,42 @@
       actionBusy = false;
       els.prepare.disabled = false;
       els.prepare.textContent = "为当前工作区预建槽位";
+    }
+  });
+
+  els.account.addEventListener("click", async () => {
+    if (actionBusy) return;
+    actionBusy = true;
+    els.account.disabled = true;
+    els.account.textContent = "检测中…";
+    try {
+      const workspaces = await getWorkspacePaths();
+      const res = await api("/api/account/sync", { workspaces, rebuild: true });
+      els.accountResult.hidden = false;
+      const lines = [];
+      lines.push(
+        `账号：${res.alias ?? "未知"}${
+          res.changed ? `（检测到由 ${res.previousAlias} 切换）` : res.previousAlias ? `（上次 ${res.previousAlias}，未变化）` : "（首次记录）"
+        }`
+      );
+      const pr = res.poolReset || {};
+      if (pr.reset) lines.push(`旧槽位：已备份并清理 ${pr.removed} 个空闲槽位（保留忙碌 ${pr.kept} 个）`);
+      else if (pr.reason === "no_pool") lines.push("旧槽位：当前没有会话池文件");
+      else lines.push("旧槽位：无需清理");
+      const p = res.prepared;
+      if (!p) lines.push("槽位：未获取到当前工作区，跳过重建");
+      else if (p.needed === false) lines.push(`槽位：${p.summary || "当前工作区已有空闲槽位，无需重建"}`);
+      else if (p.ok) lines.push(`槽位：已重建（${p.elapsedMs} ms）${p.summary ? " · " + String(p.summary).split("\n").filter(Boolean).pop() : ""}`);
+      else lines.push(`槽位：重建失败（${p.error || p.exitCode}）${p.summary ? " · " + p.summary : ""}`);
+      els.accountResult.className = `notice ${p && p.ok === false ? "error" : "info"}`;
+      els.accountResult.textContent = lines.join("\n");
+      void poll();
+    } catch (e) {
+      toast(`检测失败：${reasonLabel(e.code)}`);
+    } finally {
+      actionBusy = false;
+      els.account.disabled = false;
+      els.account.textContent = "检测账号并重建槽位";
     }
   });
 
