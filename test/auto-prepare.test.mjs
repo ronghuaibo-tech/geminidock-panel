@@ -99,3 +99,29 @@ test("maybeAutoPrepare reports no_need and missing CLI without spawning", async 
     await fs.rm(s.root, { recursive: true, force: true });
   }
 });
+
+test("auto prepare follows symlinked workspaces and refuses missing directories", async () => {
+  const s = await setup({ pool: { conversations: {} } });
+  try {
+    const link = path.join(s.root, "old-name");
+    await fs.symlink(s.ws, link);
+    // An idle slot living at the real path satisfies a workspace addressed via a symlink.
+    await fs.writeFile(
+      path.join(s.stateDir, "conv_pool.json"),
+      JSON.stringify({ conversations: { a: { status: "idle", busy_pid: 0, mount_dir: s.ws } } })
+    );
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [link] }), null);
+
+    let spawned = 0;
+    const spawnFn = () => {
+      spawned += 1;
+      return { unref() {} };
+    };
+    const missing = path.join(s.root, "does-not-exist");
+    const res = await maybeAutoPrepare({ dataDir: s.dataDir, stateDir: s.stateDir, workspaces: [missing], home: s.home, spawnFn });
+    assert.deepEqual(res, { action: "error", detail: "dir_not_found" });
+    assert.equal(spawned, 0);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});

@@ -324,3 +324,20 @@ test("workspace matching treats a workspace parent/child as the same project", a
   assert.equal(pathMatchesWorkspace("/a/b/proj2", "/a/b/proj"), false, "prefix must be a path boundary");
   assert.equal(pathMatchesWorkspace("/x", "/"), true);
 });
+
+test("workspace scoping follows symlinked workspace paths", async () => {
+  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  const linkDir = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-link-"));
+  try {
+    const link = path.join(linkDir, "proj-link");
+    await fs.symlink(fx.projectDir, link);
+    const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
+    const res = await reader.readRecentTasks({ workspaces: [link] });
+    assert.equal(res.workspaceScoped, true);
+    assert.equal(res.tasks.length, 1);
+    assert.equal(res.tasks[0].taskId, "20261229-112028");
+  } finally {
+    await fs.rm(linkDir, { recursive: true, force: true });
+    await fx.cleanup();
+  }
+});

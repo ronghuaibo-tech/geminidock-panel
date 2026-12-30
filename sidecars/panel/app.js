@@ -239,6 +239,18 @@
     return map[reason] || reason;
   }
 
+  function prepareErrorLabel(code) {
+    const map = {
+      dir_not_found: "目录不存在（当前会话的工作区文件夹可能已被移动或改名）",
+      invalid_dir: "目录路径无效",
+      cli_not_found: "未找到 gemini-app-run CLI",
+      timeout: "执行超时",
+      prepare_failed: "prepare-pool 执行失败",
+      confirm_required: "缺少确认参数"
+    };
+    return map[code] || code || "未知错误";
+  }
+
   /* ------------------------------------------------------------------ */
   /* DOM helpers                                                         */
   /* ------------------------------------------------------------------ */
@@ -361,9 +373,9 @@
       els.hookScope.textContent = "Hook 注入范围：待 M0 验证（验证前不向任何会话注入；开启后仅对新会话生效，已存在会话不追溯）";
     } else {
       const parts = scope.verified.map((v) =>
-        (v.sessionKinds || []).includes("*") ? `${v.surface} · 会话启动时` : `${v.surface}/${(v.sessionKinds || []).join("+")}`
+        (v.sessionKinds || []).includes("*") ? `${v.surface} · 会话启动 + 每轮提醒` : `${v.surface}/${(v.sessionKinds || []).join("+")}`
       );
-      els.hookScope.textContent = `Hook 注入范围：${parts.join("、") || "无"}（仅对新会话生效，已存在会话不追溯）`;
+      els.hookScope.textContent = `Hook 注入范围：${parts.join("、") || "无"}（启动提示对新会话生效；每轮提醒对已存在会话从下一条消息起生效）`;
     }
   }
 
@@ -691,7 +703,7 @@
         .map((r) => {
           const name = baseName(r.dir);
           if (r.ok) return `${name}：槽位已就绪（${r.elapsedMs} ms）${r.summary ? " · " + r.summary.split("\n").filter(Boolean).pop() : ""}`;
-          return `${name}：预建失败（${r.error || r.exitCode}）${r.summary ? " · " + r.summary : ""}`;
+          return `${name}：预建失败（${prepareErrorLabel(r.error || r.exitCode)}）${r.summary ? " · " + r.summary : ""}`;
         })
         .join("\n");
     } finally {
@@ -724,7 +736,7 @@
       if (!p) lines.push("槽位：未获取到当前工作区，跳过重建");
       else if (p.needed === false) lines.push(`槽位：${p.summary || "当前工作区已有空闲槽位，无需重建"}`);
       else if (p.ok) lines.push(`槽位：已重建（${p.elapsedMs} ms）${p.summary ? " · " + String(p.summary).split("\n").filter(Boolean).pop() : ""}`);
-      else lines.push(`槽位：重建失败（${p.error || p.exitCode}）${p.summary ? " · " + p.summary : ""}`);
+      else lines.push(`槽位：重建失败（${prepareErrorLabel(p.error || p.exitCode)}）${p.summary ? " · " + p.summary : ""}`);
       els.accountResult.className = `notice ${p && p.ok === false ? "error" : "info"}`;
       els.accountResult.textContent = lines.join("\n");
       void poll();
