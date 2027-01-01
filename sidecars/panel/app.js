@@ -491,7 +491,7 @@
     } else {
       els.accountLine.textContent = "Gemini.app 账号：未知（未读取到 account_config；换号检测跳过）";
     }
-    els.poolLine.textContent = `会话池：登记槽位 ${p.poolRegistered ?? "未知"} · 元数据标记占用 ${p.poolBusy ?? "未知"} · 可候选数量未知（未调用 AX 验证）`;
+    els.poolLine.textContent = `会话池：登记槽位 ${p.poolRegistered ?? "未知"} · 占用 ${p.poolBusy ?? "未知"} · 保留中 ${p.poolReserved ?? "未知"} · 可候选数量未知（未调用 AX 验证）`;
     els.mcpLine.textContent = `GeminiDock MCP：${s.geminiDockMcp ? s.geminiDockMcp.note : "未知"}`;
     const last = s.hook && s.hook.lastObservation;
     if (last) {

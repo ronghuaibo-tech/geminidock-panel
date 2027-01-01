@@ -98,7 +98,7 @@ test("DTO is a strict whitelist: no prompt / brief / conv_id / absolute paths", 
     assert.ok(!("prompt" in dto) && !("dir" in dto) && !("conv_id" in dto) && !("result_path" in dto));
 
     const pool = await reader.readPool();
-    assert.deepEqual(pool, { poolRegistered: 3, poolBusy: 1, poolReserved: null, poolCandidateCount: null, freshness: "current" });
+    assert.deepEqual(pool, { poolRegistered: 3, poolBusy: 1, poolReserved: 0, poolCandidateCount: null, freshness: "current" });
   } finally {
     await fx.cleanup();
   }
@@ -338,6 +338,30 @@ test("workspace scoping follows symlinked workspace paths", async () => {
     assert.equal(res.tasks[0].taskId, "20261229-112028");
   } finally {
     await fs.rm(linkDir, { recursive: true, force: true });
+    await fx.cleanup();
+  }
+});
+
+test("reserved or unfinished slots are not counted as reusable; poolReserved is exposed", async () => {
+  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  try {
+    const nowSec = Date.now() / 1000;
+    const pool = {
+      conversations: {
+        idleFree: { status: "idle", busy_pid: 0, mount_dir: fx.projectDir, last_done: true, last_outcome: "done" },
+        reserved: { status: "idle", busy_pid: 0, mount_dir: fx.projectDir, last_done: true, last_outcome: "done", reserved_until: nowSec + 3600 },
+        failedLast: { status: "idle", busy_pid: 0, mount_dir: fx.projectDir, last_done: false, last_outcome: "failed" },
+        busy: { status: "busy", busy_pid: 9, mount_dir: fx.projectDir }
+      }
+    };
+    await fs.writeFile(path.join(fx.stateDir, "conv_pool.json"), JSON.stringify(pool));
+    const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => true });
+    const res = await reader.readRecentTasks();
+    assert.equal(res.tasks[0].workspaceIdleSlots, 1, "only the free idle slot is reusable");
+    const p = await reader.readPool();
+    assert.equal(p.poolBusy, 1);
+    assert.equal(p.poolReserved, 1);
+  } finally {
     await fx.cleanup();
   }
 });

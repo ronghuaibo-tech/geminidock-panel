@@ -125,3 +125,21 @@ test("auto prepare follows symlinked workspaces and refuses missing directories"
     await fs.rm(s.root, { recursive: true, force: true });
   }
 });
+
+test("findWorkspaceNeedingSlot treats reserved, failed-last and busy slots as unavailable", async () => {
+  const s = await setup({ pool: { conversations: {} } });
+  try {
+    const now = 1_800_000_000_000;
+    const write = async (convs) => fs.writeFile(path.join(s.stateDir, "conv_pool.json"), JSON.stringify({ conversations: convs }));
+    await write({ a: { status: "idle", busy_pid: 0, mount_dir: s.ws, last_done: true, last_outcome: "done", reserved_until: now / 1000 + 3600 } });
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws], now: () => now }), s.ws);
+    await write({ a: { status: "idle", busy_pid: 0, mount_dir: s.ws, last_done: true, last_outcome: "done", reserved_until: now / 1000 - 1 } });
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws], now: () => now }), null);
+    await write({ a: { status: "idle", busy_pid: 0, mount_dir: s.ws, last_done: false, last_outcome: "failed" } });
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws], now: () => now }), s.ws);
+    await write({ a: { status: "busy", busy_pid: 4242, mount_dir: s.ws } });
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws], now: () => now, isPidAlive: (pid) => pid === 4242 }), null);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
