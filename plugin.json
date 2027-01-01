@@ -6,11 +6,11 @@
   "license": "MIT",
   "description": "GeminiDock 本地状态只读面板：按当前会话工作区显示任务与结果预览、设置默认请求模型（Neon/Helium）与「自动委派提示」（SessionStart + PreInvocation 每轮提醒，默认委派但不阻止直接 MCP 调用）、自动预建会话槽位、检测 Gemini.app 换号并重建槽位、手动环境诊断。不派发/取消任务、不做后台 AX 轮询、不读取思维链。",
   "logo": "assets/logo.svg",
-  "homepage": "https://github.com/ronghuaibo-tech/geminidock-panel",
-  "repository": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "homepage": "https://github.com/geminidock/geminidock-panel",
+  "repository": "https://github.com/geminidock/geminidock-panel",
   "author": {
-    "name": "ronghuaibo-tech",
-    "url": "https://github.com/ronghuaibo-tech"
+    "name": "geminidock",
+    "url": "https://github.com/geminidock"
   },
   "keywords": [
     "antigravity",

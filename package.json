@@ -5,10 +5,10 @@
   "private": true,
   "type": "module",
   "description": "Antigravity plugin: read-only GeminiDock status panel, delegation-hint settings (SessionStart hook), and manual environment diagnostics.",
-  "homepage": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "homepage": "https://github.com/geminidock/geminidock-panel",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ronghuaibo-tech/geminidock-panel.git"
+    "url": "git+https://github.com/geminidock/geminidock-panel.git"
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",

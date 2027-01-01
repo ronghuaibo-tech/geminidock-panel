@@ -41,7 +41,7 @@ scripts/pack-release.mjs       打包 dist/geminidock-panel-<version>.zip
 
 ```bash
 # 从 GitHub 安装到 Antigravity 全局插件目录
-git clone https://github.com/ronghuaibo-tech/geminidock-panel.git ~/.gemini/config/plugins/geminidock-panel
+git clone https://github.com/geminidock/geminidock-panel.git ~/.gemini/config/plugins/geminidock-panel
 
 cd ~/.gemini/config/plugins/geminidock-panel
 npm test                               # 68 项测试（macOS 上含 sidecar_sdk 集成测试；CI 自动跳过）
@@ -131,4 +131,4 @@ GeminiDock 的 MCP / CLI / Skill 不受影响；旧全局规则未被改动。
 
 ## License
 
-MIT © [ronghuaibo-tech](https://github.com/ronghuaibo-tech)
+MIT © [geminidock](https://github.com/geminidock)
