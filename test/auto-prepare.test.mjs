@@ -35,11 +35,17 @@ test("findWorkspaceNeedingSlot returns the first workspace without an idle slot"
       poolPath,
       JSON.stringify({ conversations: { a: { status: "idle", busy_pid: 0, mount_dir: s.ws }, b: { status: "busy", busy_pid: 9, mount_dir: s.other } } })
     );
-    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws] }), null);
-    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.ws, s.other] }), s.other);
-    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.other] }), s.other);
+    // Explicit liveness stub: the fixture's busy_pid 9 is a *stale* lease, so
+    // the behaviour must not depend on whether PID 9 happens to exist (Linux
+    // CI runners have a live PID 9, macOS does not).
+    const opts = { stateDir: s.stateDir, isPidAlive: () => false };
+    assert.equal(await findWorkspaceNeedingSlot({ ...opts, workspaces: [s.ws] }), null);
+    assert.equal(await findWorkspaceNeedingSlot({ ...opts, workspaces: [s.ws, s.other] }), s.other);
+    assert.equal(await findWorkspaceNeedingSlot({ ...opts, workspaces: [s.other] }), s.other);
     // Parent workspace matches the slot in its child directory.
-    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.root] }), null);
+    assert.equal(await findWorkspaceNeedingSlot({ ...opts, workspaces: [s.root] }), null);
+    // A live busy lease means "wait for the in-flight task", not "spawn another".
+    assert.equal(await findWorkspaceNeedingSlot({ stateDir: s.stateDir, workspaces: [s.other], isPidAlive: () => true }), null);
   } finally {
     await fs.rm(s.root, { recursive: true, force: true });
   }
