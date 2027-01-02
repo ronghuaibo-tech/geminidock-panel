@@ -63,6 +63,7 @@ html, body {
 
 html { padding: 0 !important; }
 body { max-width: 560px; }
+#panel-body[inert] { opacity: .45; }
 .plugin-card .dialog .hint + .hint { margin-top: 6px; }
 .plugin-card code { font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--gdp-ink); overflow-wrap: anywhere; user-select: all; }
 .model-card .row { flex-wrap: wrap; gap: 6px; }

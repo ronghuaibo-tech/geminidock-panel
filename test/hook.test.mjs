@@ -8,7 +8,7 @@ import {
   detectSessionKind,
   isSubagentContext
 } from "../lib/host-surface.mjs";
-import { HOOK_SCOPE, isHookScopeVerified, readObservations } from "../lib/hook-scope.mjs";
+import { HOOK_SCOPE, appendObservation, buildObservationRecord, isHookScopeVerified, readObservations } from "../lib/hook-scope.mjs";
 import { buildDelegationHint, runSessionStart } from "../hooks/session-start.mjs";
 import { buildPreInvocationReminder, runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { saveSettingsPatch } from "../lib/settings.mjs";
@@ -178,6 +178,22 @@ test("observation log never records payload values", async () => {
     assert.ok(!raw.includes("abcbrains"));
     assert.ok(raw.includes('"hasConversationId":true'));
     assert.ok(raw.includes('"transcript_path"'), "key names are recorded for M0-5 evidence");
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a long run of skips never evicts the last delivered hint", async () => {
+  const dataDir = await tmpDir();
+  try {
+    const record = (decided, reason) => buildObservationRecord({ event: "PreInvocation", surface: "app", kind: "unknown", decided, reason });
+    await appendObservation(dataDir, record("inject", "ok"));
+    for (let i = 0; i < 700; i += 1) await appendObservation(dataDir, record("skip", "already_notified"));
+    const all = await readObservations(dataDir, { limit: Infinity });
+    assert.ok(all.length < 700, "the log was compacted");
+    assert.equal(all.filter((o) => o.decided === "inject").length, 1);
+    assert.equal(all[0].decided, "skip");
+    assert.ok((await fs.stat(path.join(dataDir, "hook-observations.jsonl"))).size <= 64 * 1024);
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
   }

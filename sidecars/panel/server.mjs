@@ -38,7 +38,8 @@ import { createUsageReader, publicBalance, validConversation } from "../../lib/p
 import { readQuota } from "../../lib/task-usage.mjs";
 import { ENABLE_COMMAND, readPluginEnabled, setPluginEnabled } from "../../lib/plugin-switch.mjs";
 
-export const PLUGIN_VERSION = "0.5.0";
+// plugin.json is the single source for the version shown in the panel and the API.
+export const PLUGIN_VERSION = JSON.parse(fs.readFileSync(new URL("../../plugin.json", import.meta.url), "utf8")).version;
 export const WAIT_POLICY = Object.freeze({
   taskTimeoutSeconds: 0,
   longOperationTimeoutSeconds: 0,
@@ -83,12 +84,13 @@ const CSP_TEMPLATE = (nonce) => [
  * UI sidecars): the SDK preload is included explicitly, CSS and JS are
  * inlined, and the inline script is authorised through a per-response nonce.
  */
-export function renderPanelHtml({ template, css, js, nonce }) {
+export function renderPanelHtml({ template, css, js, nonce, version = PLUGIN_VERSION }) {
   const safeNonce = /^[A-Za-z0-9+/=_-]{16,64}$/.test(nonce) ? nonce : null;
   if (!safeNonce) throw new Error("invalid_nonce");
   if (js.includes("</script")) throw new Error("unsafe_inline_script");
   if (css.includes("</style")) throw new Error("unsafe_inline_style");
   return template
+    .replace("<!--APP_VERSION-->", version)
     .replace("<!--PRELOAD-->", '<script src="/preload.js"></script>')
     .replace("<!--APP_STYLE-->", `<style>${css}</style>`)
     .replace("<!--APP_SCRIPT-->", `<script nonce="${safeNonce}">${js}</script>`);
@@ -304,7 +306,7 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
         loadSettings(dataDir),
         reader.readRecentTasks({ limit: RECENT_TASK_LIMIT, withPreview: true, workspaces }),
         reader.readPool(),
-        readObservations(dataDir, { limit: 5 }),
+        readObservations(dataDir, { limit: Infinity }), // the log itself is capped at 64 KB
         readMcp(),
         readActiveAccountAlias({ home, env: process.env }),
         readAccountState(dataDir),

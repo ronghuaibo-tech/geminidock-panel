@@ -12,6 +12,7 @@ import {
   applySyncPlan,
   createSyncPlan,
   readSyncPlan,
+  restoreSyncBackup,
   writeSyncPlan
 } from "../lib/policy-sync.mjs";
 
@@ -91,7 +92,7 @@ test("explicit manifest has the complete fixed allowlist and read-only preview o
   const f = fixture(t);
   const before = tree(f.base);
   const plan = createSyncPlan(f);
-  assert.equal(PLUGIN_FILES.length, 48);
+  assert.equal(new Set(PLUGIN_FILES).size, PLUGIN_FILES.length);
   for (const file of ["lib/plugin-switch.mjs", "test/plugin-switch.test.mjs", "lib/panel-usage.mjs", "test/panel-usage.test.mjs", "sidecars/panel/style.css", "scripts/geminidock-wait-forever.patch"]) assert.ok(PLUGIN_FILES.includes(file));
   for (const entry of ["hooks.json", "hooks/pre-tool-use.mjs", "hooks/usage.mjs", "lib/task-usage.mjs", "lib/coordinator.mjs", "lib/host-surface.mjs", "lib/turn-state.mjs", "scripts/usage-report.mjs", "scripts/geminidock-coordinator.patch", "agents/geminidock-coordinator.md", "agents/geminidock-acceptance.md"]) assert.ok(PLUGIN_FILES.includes(entry), entry);
   assert.ok(PLUGIN_FILES.includes("scripts/geminidock-unlimited.patch"));
@@ -109,6 +110,22 @@ test("explicit manifest has the complete fixed allowlist and read-only preview o
   }
   assert.ok(!JSON.stringify(plan).includes("TOP_SECRET_fixture_text"));
   assert.deepEqual(tree(f.base), before);
+});
+
+test("every file in the source tree is covered by the sync allowlist", () => {
+  const sourceRoot = path.resolve(path.dirname(cli), "..");
+  const skipped = new Set(["dist", "node_modules", "coverage"]);
+  const missing = [];
+  const walk = (relative) => {
+    for (const entry of fs.readdirSync(path.join(sourceRoot, relative), { withFileTypes: true })) {
+      if (entry.name.startsWith(".") || skipped.has(entry.name)) continue;
+      const name = path.posix.join(relative, entry.name);
+      if (entry.isDirectory()) walk(name);
+      else if (!PLUGIN_FILES.includes(name)) missing.push(name);
+    }
+  };
+  walk("");
+  assert.deepEqual(missing, [], "add new files to PLUGIN_FILES, or a sync will silently skip them");
 });
 
 test("CLI preview and plan persistence emit one JSON document and require explicit apply", (t) => {
@@ -174,6 +191,66 @@ test("apply backs up every original before copying, preserves modes and unrelate
   assert.deepEqual(tree(f.base), after);
   assert.equal(applySyncPlan(createSyncPlan(f)).status, "unchanged");
   assert.deepEqual(tree(f.base), after);
+});
+
+test("restore returns every original, removes added files and refuses later edits", (t) => {
+  const f = fixture(t);
+  fs.unlinkSync(path.join(f.plugin, "lib/task-waiter.mjs"));
+  const read = (file) => fs.existsSync(file)
+    ? { data: fs.readFileSync(file, "utf8"), mode: fs.statSync(file).mode & 0o777 } : null;
+  const plan = createSyncPlan(f);
+  const originals = new Map(plan.entries.map(({ target }) => [target, read(target)]));
+  const { backupDirectory } = applySyncPlan(plan);
+  const sentinels = new Map(f.sentinels.map((file) => [file, read(file)]));
+
+  const synced = fs.readFileSync(f.rule);
+  fs.writeFileSync(f.rule, "edited after the sync\n");
+  const edited = tree(f.base);
+  assert.throws(() => restoreSyncBackup({ home: f.home, backup: backupDirectory }), /target_changed/);
+  assert.deepEqual(tree(f.base), edited, "a refused restore writes nothing");
+  fs.writeFileSync(f.rule, synced);
+
+  const restored = runCli(["--restore", backupDirectory, "--home", f.home]);
+  assert.equal(restored.status, 0, restored.stderr);
+  const result = JSON.parse(restored.stdout);
+  assert.equal(result.status, "restored");
+  assert.ok(result.files.some(({ action }) => action === "removed"));
+  for (const [target, original] of originals) assert.deepEqual(read(target), original, target);
+  for (const [file, original] of sentinels) assert.deepEqual(read(file), original, file);
+  assert.equal(restoreSyncBackup({ home: f.home, backup: backupDirectory }).status, "unchanged");
+  assert.ok(!fs.existsSync(path.join(f.home, ".geminidock-policy-sync-backups/.apply.lock")));
+});
+
+test("restore rejects foreign directories, edited manifests, damaged backups and conflicting arguments", (t) => {
+  const f = fixture(t);
+  const { backupDirectory, files } = applySyncPlan(createSyncPlan(f));
+  const restore = (backup) => () => restoreSyncBackup({ home: f.home, backup });
+  assert.throws(restore(f.plugin), /invalid_backup/);
+  assert.throws(restore(`${backupDirectory}-missing`), /invalid_backup/);
+  const manifestPath = path.join(backupDirectory, "manifest.json");
+  const manifest = fs.readFileSync(manifestPath, "utf8");
+  for (const edit of [
+    (copy) => { copy.files[0].target = path.join(f.home, ".gemini/config/auth.json"); },
+    (copy) => { copy.files[0].backup = path.join(f.home, ".gemini/config/auth.json"); },
+    (copy) => { copy.files[1] = copy.files[0]; },
+    (copy) => { copy.files[0].previousMode = 0o777; }
+  ]) {
+    const copy = JSON.parse(manifest);
+    edit(copy);
+    fs.writeFileSync(manifestPath, JSON.stringify(copy));
+    const before = tree(f.base);
+    assert.throws(restore(backupDirectory), /invalid_backup/);
+    assert.deepEqual(tree(f.base), before);
+  }
+  fs.writeFileSync(manifestPath, manifest);
+  fs.writeFileSync(files.find(({ backup }) => backup).backup, "damaged\n");
+  const before = tree(f.base);
+  assert.throws(restore(backupDirectory), /backup_changed/);
+  assert.deepEqual(tree(f.base), before);
+  for (const args of [["--reload"], ["--restore"], ["--restore", backupDirectory, "--apply"], ["--restore", backupDirectory, "--root", f.root]]) {
+    assert.equal(runCli([...args]).status, 1, args.join(" "));
+  }
+  assert.deepEqual(tree(f.base), before);
 });
 
 test("CLI applies a saved injected-home plan and writes the restore manifest", (t) => {

@@ -125,6 +125,33 @@ test("unknown field on disk is rejected on load", async () => {
   }
 });
 
+test("consent to an older notice pauses delegation without breaking the settings", async () => {
+  const dir = await tmpDir();
+  try {
+    const old = {
+      ...defaultSettings(), requestedModel: "Helium", autoDelegateHint: true,
+      riskAcknowledgementVersion: 1, riskAcknowledgedAt: "2026-12-29T10:00:00.000Z"
+    };
+    await fs.writeFile(settingsFilePath(dir), JSON.stringify(old));
+    const loaded = await loadSettings(dir);
+    assert.equal(loaded.ok, true);
+    assert.equal(loaded.settings.autoDelegateHint, false);
+    assert.equal(loaded.settings.requestedModel, "Helium");
+    assert.equal(isRiskAcknowledged(loaded.settings), false);
+    assert.equal(summarizeSettings(loaded).riskAckOutdated, true);
+    assert.equal(await fs.readFile(settingsFilePath(dir), "utf8"), JSON.stringify(old), "loading never rewrites the file");
+    assert.equal((await saveSettingsPatch(dir, { autoDelegateHint: true })).reason, "risk_ack_required");
+    assert.equal((await saveSettingsPatch(dir, { requestedModel: "Neon" })).ok, true, "the model stays switchable");
+    const renewed = await saveSettingsPatch(dir, { autoDelegateHint: true, acknowledgeRisk: true });
+    assert.equal(renewed.settings.autoDelegateHint, true);
+    assert.equal(summarizeSettings(await loadSettings(dir)).riskAckOutdated, false);
+    await fs.writeFile(settingsFilePath(dir), JSON.stringify({ ...old, riskAcknowledgementVersion: 99 }));
+    assert.equal((await loadSettings(dir)).reason, "invalid");
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("rapid concurrent patches serialise without losing updates", async () => {
   const dir = await tmpDir();
   try {

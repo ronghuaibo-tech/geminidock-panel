@@ -1,5 +1,6 @@
 """Offline smoke test. Pass a trusted GeminiDock core directory, not a real task."""
 import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -216,6 +217,20 @@ class CoreWait(unittest.TestCase):
         self.assertRaises(ValueError, self.mcp['_run_dispatch'], str(self.root), 'a'*1201)
         for tool in self.mcp['TOOLS']:
             self.assertEqual(tool['inputSchema']['properties']['result_mode']['default'], 'summary')
+
+    def test_state_files_are_private(self):
+        self.addCleanup(os.umask, os.umask(0o022))
+        state = self.root / 'state'
+        self.cli['cmd_status'] = lambda args: self.cli['ensure_state_dirs']() or 0
+        with patch.object(sys, 'argv', ['gemini-app-run', 'status']):
+            self.cli['main']()
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        os.umask(0o022)
+        with patch.object(sys, 'stdin', io.StringIO('')):
+            self.mcp['main']()
+        note = state / 'note'
+        note.write_text('x')
+        self.assertEqual(note.stat().st_mode & 0o777, 0o600)
 
     def test_defaults_and_validation(self):
         self.assertEqual(self.cli['build_parser']().parse_args([]).timeout, 0)

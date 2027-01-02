@@ -1,4 +1,4 @@
-# Gemini 客户端控制台（geminidock-panel 0.5.0）
+# Gemini 客户端控制台（geminidock-panel）
 
 首页顶部保留 **客户端模型**（Neon / Helium），无需展开设置，关闭自动委派也可选择。保存后用于下一次派发，不切换正在运行的任务或反重力主会话模型。
 
@@ -53,7 +53,7 @@ node scripts/usage-report.mjs --task-id <id> --json
 
 ### 配套核心
 
-先备份 `gemini-app-run` 和 `mcp_server.py`。第一层为原版 MCP 1.2.0 的不限时补丁；已使用 0.3.2 不限时核心时跳过第一层。第二层为统筹版必需的摘要与新会话审查。第三层为 0.4.1 的无期限交接补丁；升级自 0.4.0（MCP 1.2.1）时仅使用第三层。每层只在预检通过时应用；已打过的用 `git apply --reverse --check` 确认。版本不匹配立即停止，不强制应用。验证脚本模拟客户端，不发真实任务。
+先备份 `gemini-app-run` 和 `mcp_server.py`。第一层为原版 MCP 1.2.0 的不限时补丁；已使用 0.3.2 不限时核心时跳过第一层。第二层为统筹版必需的摘要与新会话审查。第三层为 0.4.1 的无期限交接补丁，升级自 0.4.0（MCP 1.2.1）时从这里开始。第四层为 0.5.1 的权限补丁，核心新建的任务状态仅当前用户可读。每层只在预检通过时应用；已打过的用 `git apply --reverse --check` 确认。版本不匹配立即停止，不强制应用。验证脚本模拟客户端，不发真实任务。
 
 ```bash
 core="$HOME/.local/share/geminidock"
@@ -65,6 +65,9 @@ patch_file="$PWD/scripts/geminidock-coordinator.patch"
 git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file"
 # 0.4.0 核心从这里开始
 patch_file="$PWD/scripts/geminidock-wait-forever.patch"
+git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file"
+# 0.4.1 和 0.5.0 核心从这里开始
+patch_file="$PWD/scripts/geminidock-private-state.patch"
 git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file" && python3 -I -B test/verify-core-wait.py "$core"
 ```
 
@@ -74,7 +77,15 @@ git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --
 
 ```bash
 node scripts/sync-policy.mjs --plan "$HOME/geminidock-policy-plan.json"
-node scripts/sync-policy.mjs --apply --plan "$HOME/geminidock-policy-plan.json"
+node scripts/sync-policy.mjs --apply --reload --plan "$HOME/geminidock-policy-plan.json"
+```
+
+`--reload` 在写入后关闭再启用插件，并核对面板实际版本。已由用户关闭的插件保持关闭；反重力未运行时不切换，下次启动载入新版。同步成功后计划文件即可删除，回滚只依赖备份目录。
+
+撤销一次同步用下面的命令，备份目录见同步输出的 `backupDirectory`。它会还原原文件并删除那次新增的文件；同步后又改过的文件会使恢复在写入前停止。连续多次同步需从最新的备份开始倒序恢复。
+
+```bash
+node scripts/sync-policy.mjs --restore "<备份目录>" --reload
 ```
 
 ### 验证和打包

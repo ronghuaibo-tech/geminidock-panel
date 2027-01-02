@@ -446,7 +446,9 @@
     }
     els.riskLine.textContent = st.riskAcknowledged
       ? `风险确认：已确认于 ${fmtLocal(st.settings.riskAcknowledgedAt)}（说明版本 ${st.settings.riskAcknowledgementVersion}）`
-      : "风险确认：未确认（开启自动委派提示前需确认）";
+      : st.riskAckOutdated
+        ? "风险确认：说明有更新，之前的确认已失效（重新开启自动委派时需再次确认）"
+        : "风险确认：未确认（开启自动委派提示前需确认）";
     els.revoke.hidden = !st.riskAcknowledged;
     els.revoke.textContent = "撤回风险确认";
     revokeArmed = false;
@@ -474,7 +476,9 @@
       const model = delegation.requestedModel ? ` · ${delegation.requestedModel}` : "";
       els.delegation.textContent = `自动委派已启用${model} · Gemini 执行与复核，反重力最终验收`;
     } else if (delegationEnabled === false) {
-      els.delegation.textContent = "自动委派：未启用";
+      els.delegation.textContent = s.settings?.riskAckOutdated
+        ? "自动委派：已暂停 · 风险说明有更新，请在设置中重新开启并确认"
+        : "自动委派：未启用";
     } else {
       els.delegation.textContent = "自动委派：状态未知";
     }
@@ -1097,6 +1101,8 @@
     toggle.setAttribute("aria-checked", off ? "false" : "true");
     toggle.disabled = off || pluginSwitching;
     $("plugin-off").hidden = !off;
+    // Nothing below the switch can work without the sidecar. Refresh stays usable in the header.
+    $("panel-body").inert = off;
     if (off) {
       $("plugin-dialog").hidden = true;
       $("plugin-note").textContent = "面板已停止自动刷新。";

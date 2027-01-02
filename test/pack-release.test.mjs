@@ -17,6 +17,7 @@ const releaseFiles = [
   "scripts/wait-task.mjs", "scripts/sync-policy.mjs", "policy/gemini-client-first.md", "policy/gemini-app.SKILL.md",
   "scripts/geminidock-unlimited.patch", "test/verify-core-wait.py",
   "scripts/geminidock-wait-forever.patch",
+  "scripts/geminidock-private-state.patch",
   "scripts/geminidock-coordinator.patch", "scripts/usage-report.mjs",
   "agents/geminidock-coordinator.md", "agents/geminidock-acceptance.md"
 ].sort();

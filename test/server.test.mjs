@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
@@ -23,6 +23,7 @@ const SDK_LOADER = path.join(os.homedir(), ".gemini", "antigravity", "lib", "nod
 const SDK_AVAILABLE = existsSync(SDK_LOADER);
 const SKIP_NO_SDK = SDK_AVAILABLE ? false : "sidecar_sdk not installed (bundled with the Antigravity App on macOS)";
 const TOKEN = "ui-token-for-tests";
+const manifestVersion = (name) => JSON.parse(readFileSync(path.join(PLUGIN_ROOT, name), "utf8")).version;
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -112,6 +113,34 @@ function postChunked(port, route, chunk, count, { prefix = "", suffix = "" } = {
   });
 }
 
+test("plugin.json and package.json carry the same version", () => {
+  assert.match(manifestVersion("plugin.json"), /^\d+\.\d+\.\d+$/);
+  assert.equal(manifestVersion("package.json"), manifestVersion("plugin.json"));
+});
+
+test("state API reports the last delivered hint even behind many skips", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-last-hint-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const dataDir = path.join(home, "data");
+  await fs.mkdir(dataDir);
+  const at = "2027-01-01T00:00:00.000Z";
+  const records = [
+    { at, decided: "inject", reason: "ok" },
+    ...Array.from({ length: 20 }, () => ({ at: "2027-01-01T01:00:00.000Z", decided: "skip", reason: "already_notified" }))
+  ];
+  await fs.writeFile(path.join(dataDir, "hook-observations.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const handlers = createHandlers({
+    Response, dataDir, home, stateDir: path.join(home, "state"),
+    reader: {
+      readRecentTasks: async () => ({ tasks: [], freshness: "current" }),
+      readPool: async () => ({ freshness: "unknown" })
+    }
+  });
+  const result = await handlers["/api/state"]({});
+  assert.equal(result.delegation.lastInjectionAt, at);
+  assert.equal(result.hook.lastObservation.decided, "skip");
+});
+
 test("missing ANTIGRAVITY_SIDECAR_UI_TOKEN → exits 1 without serving", async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
   const port = await freePort();
@@ -169,6 +198,7 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       assert.equal(r.headers.get("cache-control"), "no-store, max-age=0");
       const html = await r.text();
       assert.ok(html.includes("Gemini 客户端控制台"));
+      assert.ok(html.includes(`class="version">${manifestVersion("plugin.json")}</span>`), "the page shows the manifest version");
       assert.ok(html.includes('<script src="/preload.js"></script>'), "SDK preload is included explicitly");
       assert.ok(!/src="\/app\.js"/.test(html) && !/href="\/style\.css"/.test(html), "page is self-contained");
       const nonceMatch = /script-src 'self' 'nonce-([^']+)'/.exec(csp);
@@ -194,7 +224,7 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       const s = r.json;
       assert.equal(s.connection, "ok");
       assert.equal(s.plugin.name, "geminidock-panel");
-      assert.equal(s.plugin.version, "0.5.0");
+      assert.equal(s.plugin.version, manifestVersion("plugin.json"));
       assert.equal(s.plugin.enabled, null, "no host config in the temp HOME");
       assert.deepEqual(s.waitPolicy, { taskTimeoutSeconds: 0, longOperationTimeoutSeconds: 0, completion: "terminal-state", pollIntervalMs: 1500 });
       assert.equal(s.delegation.enabled, false);

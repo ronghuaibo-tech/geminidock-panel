@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "geminidock-panel",
   "displayName": "Gemini 客户端控制台",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "description": "GeminiDock 统筹模式：Gemini 客户端执行与复核，反重力最终验收。含工具门禁、本地等待、独立审查和账户额度观测。",
   "logo": "assets/logo.svg",

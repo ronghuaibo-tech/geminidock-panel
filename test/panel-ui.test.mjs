@@ -576,7 +576,7 @@ test("the narrow layout keeps version, task-first groups, delegation delivery, a
     hook: { lastObservation: { decided: "inject", at: "2027-01-01T00:01:00Z", surface: "Antigravity", kind: "main" } },
     waitPolicy: { taskTimeoutSeconds: 0, completion: "terminal-state", pollIntervalMs: 1500 }
   }) });
-  assert.match(html, /0\.5\.0/);
+  assert.match(html, /id="version-label"[^>]*><!--APP_VERSION-->/);
   assert.match(html, /<details[^>]+id="card-settings"/);
   assert.match(html, /<details[^>]+id="card-env"/);
   assert.match(ui.node("task-progress").textContent, /执行中 · 暂未写入结果/);
@@ -623,6 +623,7 @@ test("master switch asks first, disables once, then stops polling and explains h
   assert.equal(ui.node("toggle-plugin").getAttribute("aria-checked"), "false");
   assert.equal(ui.node("toggle-plugin").disabled, true);
   assert.match(ui.node("plugin-off").textContent, /agy plugin enable geminidock-panel/);
+  assert.equal(ui.node("panel-body").inert, true, "controls that need the sidecar are unavailable");
   const before = requests(ui).length;
   await ui.clock.tick(6_000);
   await ui.visibility(true);
@@ -632,6 +633,7 @@ test("master switch asks first, disables once, then stops polling and explains h
   await ui.click("btn-refresh");
   assert.equal(ui.node("toggle-plugin").getAttribute("aria-checked"), "true");
   assert.equal(ui.node("plugin-off").hidden, true);
+  assert.equal(ui.node("panel-body").inert, false);
   const resumed = requests(ui).length;
   await ui.clock.tick(3_000);
   assert.ok(requests(ui).length > resumed);
@@ -652,6 +654,17 @@ test("master switch failure stays on, while a lost reply is reported as unconfir
   await lost.click("btn-plugin-confirm");
   assert.match(lost.node("plugin-off").textContent, /未收到确认/);
   assert.doesNotMatch(lost.node("plugin-off").textContent, /插件已关闭，/);
+});
+
+test("an outdated risk acknowledgement explains the pause and asks again", async () => {
+  const current = snapshot();
+  Object.assign(current.settings, { source: "file", riskAcknowledged: false, riskAckOutdated: true });
+  const ui = await mount({ initialState: current });
+  assert.match(ui.node("delegation-line").textContent, /已暂停.*重新开启并确认/);
+  assert.match(ui.node("risk-line").textContent, /之前的确认已失效/);
+  await ui.click("toggle-hint");
+  assert.equal(ui.node("risk-dialog").hidden, false);
+  assert.equal(requests(ui, "/api/settings").length, 0);
 });
 
 test("master switch waits for a running panel operation", async () => {

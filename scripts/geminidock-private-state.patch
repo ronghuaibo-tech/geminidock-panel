@@ -1,0 +1,22 @@
+--- a/gemini-app-run
++++ b/gemini-app-run
+@@ -3543,6 +3543,8 @@
+ 
+ 
+ def main() -> int:
++    # 任务状态含提示词和目录，本进程新建的文件只允许当前用户访问。
++    os.umask(0o077)
+     parser = build_parser()
+     args = parser.parse_args()
+ 
+--- a/mcp_server.py
++++ b/mcp_server.py
+@@ -547,6 +547,8 @@
+ 
+ 
+ def main() -> int:
++    # 任务状态含提示词和目录，本进程新建的文件只允许当前用户访问。
++    os.umask(0o077)
+     # 轻量并发处理 tools/call，确保长时 dispatch/followup 等待期间同一 stdio 连接上的 status/ping 立即响应
+     with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-worker") as pool:
+         for raw in sys.stdin:
