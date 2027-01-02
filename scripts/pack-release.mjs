@@ -39,7 +39,7 @@ const entries = [
   "assets/logo.svg",
   "sidecars/panel/sidecar.json", "sidecars/panel/server.mjs", "sidecars/panel/index.html",
   "sidecars/panel/app.js", "sidecars/panel/style.css",
-  "docs/M0-验证记录.md", "docs/设计说明-v0.3.md",
+  "docs/M0-验证记录.md", "docs/设计说明-v0.3.md", "docs/发布说明-v0.5.2.md",
   "scripts/m0-report.mjs", "scripts/pack-release.mjs", "scripts/wait-task.mjs", "scripts/sync-policy.mjs",
   "policy/gemini-client-first.md", "policy/gemini-app.SKILL.md",
   "scripts/geminidock-unlimited.patch", "test/verify-core-wait.py",

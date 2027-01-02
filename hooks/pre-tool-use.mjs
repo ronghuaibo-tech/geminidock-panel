@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { fileURLToPath } from "node:url";
 import { classifyCall, checkCall } from "../lib/coordinator.mjs";
+import { CONFIRM_RISK_TEXT } from "../lib/delegation-policy.mjs";
 import { trackTool } from "../lib/task-usage.mjs";
 import { detectHostSurface, detectSessionKind, isSubagentContext, parseHookPayload } from "../lib/host-surface.mjs";
 import { isHookScopeVerified } from "../lib/hook-scope.mjs";
@@ -17,10 +18,17 @@ export async function runPreToolUse(raw, env = process.env, deps = {}) {
   try {
     const loaded = await loadSettings(dataDir);
     if (!loaded.ok) return unavailable;
-    if (!loaded.settings.autoDelegateHint || !isRiskAcknowledged(loaded.settings)) return {};
+    if (!loaded.settings.autoDelegateHint) return {};
+    const confirmed = isRiskAcknowledged(loaded.settings);
     const call = classifyCall(payload.toolCall ?? payload.tool_call);
+    // A missing or expired confirmation never opens the gate. Tasks dispatched
+    // earlier can still be awaited and collected; nothing new starts.
+    if (!confirmed && !["read", "coordinate", "wait", "status"].includes(call.kind)) {
+      return { decision: "deny", reason: CONFIRM_RISK_TEXT };
+    }
     const result = await checkCall(call, { stateDir: resolveGeminiDockStateDir(env), probe: deps.probe });
-    if (result.decision === "deny") await trackTool(payload, env, dataDir, true).catch(() => {});
+    // Metering is part of the notice, so it waits for the confirmation too.
+    if (confirmed && result.decision === "deny") await trackTool(payload, env, dataDir, true).catch(() => {});
     return result;
   } catch { return unavailable; }
 }

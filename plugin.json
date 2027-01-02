@@ -2,12 +2,12 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "geminidock-panel",
   "displayName": "Gemini 客户端控制台",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "license": "MIT",
   "description": "GeminiDock 统筹模式：Gemini 客户端执行与复核，反重力最终验收。含工具门禁、本地等待、独立审查和账户额度观测。",
   "logo": "assets/logo.svg",
-  "homepage": "https://github.com/geminidock/geminidock-panel",
-  "repository": "https://github.com/geminidock/geminidock-panel",
+  "homepage": "https://github.com/ronghuaibo-tech/geminidock-panel",
+  "repository": "https://github.com/ronghuaibo-tech/geminidock-panel",
   "author": {
     "name": "geminidock",
     "url": "https://github.com/geminidock"

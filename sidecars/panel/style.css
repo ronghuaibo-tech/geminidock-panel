@@ -114,6 +114,8 @@ button { font: inherit; }
   box-shadow: var(--gdp-shadow);
 }
 .hero-card { border-top: 3px solid var(--gdp-accent); padding-top: 10px; }
+.renew-card { border-color: var(--gdp-warn); background: var(--gdp-warn-bg); }
+.renew-card .hint { margin-top: 5px; color: var(--gdp-ink); }
 .card-head {
   display: flex;
   align-items: center;

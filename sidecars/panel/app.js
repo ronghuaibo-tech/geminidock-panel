@@ -423,6 +423,7 @@
     if ($("model-note").textContent !== note) $("model-note").textContent = note;
     if (!st.readable) {
       els.riskDialog.hidden = true;
+      $("risk-renew").hidden = true;
       els.settingsError.hidden = false;
       els.settingsError.textContent = `设置未读取（原因：${reasonLabel(st.reason)}）。主会话工具暂停，请先恢复设置。`;
       els.settingsSource.textContent = "";
@@ -447,7 +448,7 @@
     els.riskLine.textContent = st.riskAcknowledged
       ? `风险确认：已确认于 ${fmtLocal(st.settings.riskAcknowledgedAt)}（说明版本 ${st.settings.riskAcknowledgementVersion}）`
       : st.riskAckOutdated
-        ? "风险确认：说明有更新，之前的确认已失效（重新开启自动委派时需再次确认）"
+        ? `风险确认：说明有更新，之前的确认已失效（${st.settings.autoDelegateHint ? "请点上方「查看并确认」" : "重新开启自动委派时需再次确认"}）`
         : "风险确认：未确认（开启自动委派提示前需确认）";
     els.revoke.hidden = !st.riskAcknowledged;
     els.revoke.textContent = "撤回风险确认";
@@ -455,7 +456,10 @@
     els.reset.hidden = st.source === "default";
     const riskText = (s.riskNotice && s.riskNotice.text) || "";
     if (els.riskText.textContent !== riskText) els.riskText.textContent = riskText;
-    if (st.riskAcknowledged || st.settings.autoDelegateHint) els.riskDialog.hidden = true;
+    // The switch can be on without current consent after an update. Keep the
+    // dialog open while the user reads it, and show the prompt outside settings.
+    $("risk-renew").hidden = Boolean(st.riskAcknowledged) || !st.settings.autoDelegateHint;
+    if (st.riskAcknowledged) els.riskDialog.hidden = true;
 
     const scope = s.hookScope || { status: "pending-m0", verified: [] };
     if (scope.status !== "verified") {
@@ -472,18 +476,15 @@
     const delegation = s.delegation || {};
     const settingEnabled = Boolean(s.settings && s.settings.settings && s.settings.settings.autoDelegateHint);
     const delegationEnabled = delegation.enabled === undefined ? settingEnabled : delegation.enabled;
-    if (delegationEnabled === true) {
+    if (delegation.confirmationRequired === true) {
+      els.delegation.textContent = "自动委派：已开启，等待确认风险说明 · 确认前主会话只读，不写入、不派发";
+    } else if (delegationEnabled === true) {
       const model = delegation.requestedModel ? ` · ${delegation.requestedModel}` : "";
       els.delegation.textContent = `自动委派已启用${model} · Gemini 执行与复核，反重力最终验收`;
     } else if (delegationEnabled === false) {
-      els.delegation.textContent = s.settings?.riskAckOutdated
-        ? "自动委派：已暂停 · 风险说明有更新，请在设置中重新开启并确认"
-        : "自动委派：未启用";
+      els.delegation.textContent = "自动委派：未启用";
     } else {
       els.delegation.textContent = "自动委派：状态未知";
-    }
-    if (delegation.confirmationRequired === true) {
-      els.delegation.textContent += " · 需要确认";
     }
 
     const last = s.hook && s.hook.lastObservation;
@@ -894,6 +895,13 @@
       return;
     }
     els.riskDialog.hidden = false;
+  });
+
+  // The dialog sits inside the collapsed settings card, so open that first.
+  $("btn-renew").addEventListener("click", () => {
+    $("card-settings").open = true;
+    els.riskDialog.hidden = false;
+    els.riskDialog.scrollIntoView?.({ block: "nearest" });
   });
 
   els.riskCancel.addEventListener("click", () => {

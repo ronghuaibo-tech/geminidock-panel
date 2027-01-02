@@ -656,11 +656,39 @@ test("master switch failure stays on, while a lost reply is reported as unconfir
   assert.doesNotMatch(lost.node("plugin-off").textContent, /插件已关闭，/);
 });
 
-test("an outdated risk acknowledgement explains the pause and asks again", async () => {
+test("an expired confirmation keeps the switch on and can be renewed from the top of the panel", async () => {
+  assert.ok(html.indexOf('id="btn-renew"') < html.indexOf("<details"), "the prompt is not hidden in a collapsed card");
+  const current = snapshot({ delegation: { enabled: true, requestedModel: "Neon", confirmationRequired: true } });
+  Object.assign(current.settings, {
+    source: "file", riskAcknowledged: false, riskAckOutdated: true,
+    settings: { requestedModel: "Neon", autoDelegateHint: true }
+  });
+  const ui = await mount({ initialState: current, fetch: (call) => call.path === "/api/settings"
+    ? Promise.resolve(response({
+      settings: { ...current.settings, riskAcknowledged: true, riskAckOutdated: false }, hookScope: current.hookScope
+    })) : undefined });
+  assert.equal(ui.node("toggle-hint").getAttribute("aria-checked"), "true");
+  assert.equal(ui.node("risk-renew").hidden, false);
+  assert.match(ui.node("delegation-line").textContent, /等待确认风险说明/);
+  assert.match(ui.node("risk-line").textContent, /之前的确认已失效.*查看并确认/);
+  await ui.click("btn-renew");
+  assert.equal(ui.node("card-settings").open, true);
+  await ui.clock.tick(4_500);
+  assert.equal(ui.node("risk-dialog").hidden, false, "polling does not close the notice while it is being read");
+  assert.equal(requests(ui, "/api/settings").length, 0);
+  await ui.click("btn-risk-confirm");
+  assert.deepEqual(requests(ui, "/api/settings").map((call) => call.body), [{ autoDelegateHint: true, acknowledgeRisk: true }]);
+  assert.equal(ui.node("risk-renew").hidden, true);
+  assert.equal(ui.node("risk-dialog").hidden, true);
+  assert.match(ui.node("delegation-line").textContent, /自动委派已启用/);
+});
+
+test("an expired confirmation with delegation off stays quiet until the user turns it on", async () => {
   const current = snapshot();
   Object.assign(current.settings, { source: "file", riskAcknowledged: false, riskAckOutdated: true });
   const ui = await mount({ initialState: current });
-  assert.match(ui.node("delegation-line").textContent, /已暂停.*重新开启并确认/);
+  assert.equal(ui.node("risk-renew").hidden, true);
+  assert.match(ui.node("delegation-line").textContent, /未启用/);
   assert.match(ui.node("risk-line").textContent, /之前的确认已失效/);
   await ui.click("toggle-hint");
   assert.equal(ui.node("risk-dialog").hidden, false);

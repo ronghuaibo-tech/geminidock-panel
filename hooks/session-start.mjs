@@ -2,14 +2,14 @@
 /**
  * SessionStart hook (design v0.3 §4).
  *
- * Decision order — every branch except the last returns `{}` (no injection):
+ * Decision order — branches 1 to 6 return `{}` (no injection):
  *   1. no/invalid payload            → skip
  *   2. subagent / swarm worker       → skip (the main agent delegates)
  *   3. scope not yet verified (M0-5) → skip
  *   4. surface/kind not in scope     → skip
  *   5. settings unreadable/corrupt   → skip  ("设置未读取，未注入委派提示")
  *   6. autoDelegateHint=false        → skip
- *   7. risk not acknowledged         → skip
+ *   7. risk not acknowledged         → ask the user to confirm in the panel
  *   8. otherwise                     → inject Gemini execution/review guidance
  *
  * Every invocation appends one sanitised observation (key names + booleans)
@@ -20,7 +20,7 @@
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { syncAccount } from "../lib/account.mjs";
-import { buildPolicyHint } from "../lib/delegation-policy.mjs";
+import { buildPolicyHint, CONFIRM_RISK_TEXT } from "../lib/delegation-policy.mjs";
 import { decideHint } from "../lib/turn-state.mjs";
 import {
   detectHostSurface,
@@ -68,7 +68,11 @@ export async function runSessionStart(rawInput, env = process.env, deps = {}) {
       return await skip(settings.reason === "corrupt" || settings.reason === "invalid" ? "settings_corrupt" : "settings_unreadable");
     }
     if (!settings.settings.autoDelegateHint) return await skip("hint_disabled");
-    if (!isRiskAcknowledged(settings.settings)) return await skip("risk_not_acknowledged");
+    if (!isRiskAcknowledged(settings.settings)) {
+      const notice = await decideHint(payload, env, dataDir, "risk-unconfirmed", "SessionStart", deps.policyVersion);
+      await observe(dataDir, record("skip", "risk_not_acknowledged"));
+      return notice === "duplicate" ? {} : { injectSteps: [{ systemMessage: { systemMessage: CONFIRM_RISK_TEXT } }] };
+    }
 
     try {
       const workspaces = normalizeWorkspacePaths(payload.workspacePaths ?? payload.workspace_paths);

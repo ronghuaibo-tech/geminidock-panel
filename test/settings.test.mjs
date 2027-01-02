@@ -125,7 +125,7 @@ test("unknown field on disk is rejected on load", async () => {
   }
 });
 
-test("consent to an older notice pauses delegation without breaking the settings", async () => {
+test("consent to an older notice keeps the switch on but no longer counts as confirmed", async () => {
   const dir = await tmpDir();
   try {
     const old = {
@@ -135,13 +135,19 @@ test("consent to an older notice pauses delegation without breaking the settings
     await fs.writeFile(settingsFilePath(dir), JSON.stringify(old));
     const loaded = await loadSettings(dir);
     assert.equal(loaded.ok, true);
-    assert.equal(loaded.settings.autoDelegateHint, false);
+    assert.equal(loaded.settings.autoDelegateHint, true, "an update must not switch delegation off");
     assert.equal(loaded.settings.requestedModel, "Helium");
     assert.equal(isRiskAcknowledged(loaded.settings), false);
     assert.equal(summarizeSettings(loaded).riskAckOutdated, true);
     assert.equal(await fs.readFile(settingsFilePath(dir), "utf8"), JSON.stringify(old), "loading never rewrites the file");
     assert.equal((await saveSettingsPatch(dir, { autoDelegateHint: true })).reason, "risk_ack_required");
-    assert.equal((await saveSettingsPatch(dir, { requestedModel: "Neon" })).ok, true, "the model stays switchable");
+    const switched = await saveSettingsPatch(dir, { requestedModel: "Neon" });
+    assert.equal(switched.ok, true, "the model stays switchable");
+    assert.equal(switched.settings.autoDelegateHint, true, "switching the model never turns delegation off");
+    assert.equal(summarizeSettings(switched).riskAckOutdated, true);
+    assert.equal(summarizeSettings(switched).riskAcknowledged, false);
+    const onDisk = JSON.parse(await fs.readFile(settingsFilePath(dir), "utf8"));
+    assert.deepEqual([onDisk.autoDelegateHint, onDisk.riskAcknowledgementVersion], [true, 1], "an old consent is never upgraded silently");
     const renewed = await saveSettingsPatch(dir, { autoDelegateHint: true, acknowledgeRisk: true });
     assert.equal(renewed.settings.autoDelegateHint, true);
     assert.equal(summarizeSettings(await loadSettings(dir)).riskAckOutdated, false);

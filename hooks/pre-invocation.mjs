@@ -4,14 +4,15 @@
  * separate Gemini review before summarising, using the shared default policy.
  *
  * Same gates as SessionStart: subagent → skip, unverified scope → skip,
- * settings unreadable / hint off / risk not acknowledged → skip. Any error
+ * settings unreadable / hint off → skip, risk not acknowledged → ask the user
+ * to confirm in the panel instead of sending the policy. Any error
  * yields `{}` (never blocks the turn). Observations are recorded with
  * `event: "PreInvocation"` so M0-5 reporting can tell them apart.
  */
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { syncAccount } from "../lib/account.mjs";
-import { buildPolicyHint } from "../lib/delegation-policy.mjs";
+import { buildPolicyHint, CONFIRM_RISK_TEXT } from "../lib/delegation-policy.mjs";
 import { decideHint, recentSteps } from "../lib/turn-state.mjs";
 import { conversationId } from "../lib/host-surface.mjs";
 import { trackRequest } from "../lib/task-usage.mjs";
@@ -61,7 +62,13 @@ export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
       return await skip(settings.reason === "corrupt" || settings.reason === "invalid" ? "settings_corrupt" : "settings_unreadable");
     }
     if (!settings.settings.autoDelegateHint) return await skip("hint_disabled");
-    if (!isRiskAcknowledged(settings.settings)) return await skip("risk_not_acknowledged");
+    if (!isRiskAcknowledged(settings.settings)) {
+      // Deduplicated like the policy; confirming changes the stamp, so the full policy follows.
+      const notice = await decideHint(payload, env, dataDir, "risk-unconfirmed", "PreInvocation", deps.policyVersion);
+      await observe(dataDir, record("skip", "risk_not_acknowledged"));
+      if (notice === "park") return { terminationBehavior: "terminate" };
+      return notice === "duplicate" ? {} : { injectSteps: [{ systemMessage: { systemMessage: CONFIRM_RISK_TEXT } }] };
+    }
 
     // Account checks and the existing auto-prepare cooldown are independent of reminder deduplication.
     try {

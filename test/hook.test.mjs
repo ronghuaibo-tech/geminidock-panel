@@ -271,6 +271,38 @@ test("PreInvocation reminder: injects per turn only when verified + enabled + ac
   }
 });
 
+test("an expired confirmation asks the user once per request, then confirming restores the full policy", async () => {
+  const dataDir = await tmpDir();
+  try {
+    await enableHint(dataDir);
+    const file = path.join(dataDir, "settings.json");
+    const saved = JSON.parse(await fs.readFile(file, "utf8"));
+    await fs.writeFile(file, JSON.stringify({ ...saved, riskAcknowledgementVersion: 1 }));
+    let syncs = 0;
+    const deps = { dataDir, syncAccount: async () => { syncs += 1; } };
+    const payload = { ...APP_PAYLOAD, conversationId: "a1", lastUserInput: "按照问题清单开始整改", workspacePaths: ["/Users/u/project"] };
+    const pre = (extra) => runPreInvocation(JSON.stringify({ ...payload, ...extra }), {}, deps);
+    const textOf = (out) => out.injectSteps[0].systemMessage.systemMessage;
+
+    const started = textOf(await runSessionStart(JSON.stringify(payload), {}, deps));
+    assert.match(started, /查看并确认/);
+    assert.doesNotMatch(started, /MCP dispatch/);
+    assert.equal((await readObservations(dataDir, { limit: 1 }))[0].reason, "risk_not_acknowledged");
+    assert.deepEqual(await pre({ invocationNum: 0 }), {}, "SessionStart already told this request");
+    assert.deepEqual(await pre({ invocationNum: 1 }), {}, "tool results do not repeat the notice");
+    assert.match(textOf(await pre({ invocationNum: 0, lastUserInput: "继续" })), /查看并确认/);
+    assert.equal(syncs, 0, "account and slot work waits for consent");
+
+    assert.equal((await saveSettingsPatch(dataDir, { autoDelegateHint: true, acknowledgeRisk: true })).ok, true);
+    const resumed = textOf(await pre({ invocationNum: 1, lastUserInput: "继续" }));
+    assert.match(resumed, /MCP dispatch/);
+    assert.doesNotMatch(resumed, /查看并确认/);
+    assert.equal(syncs, 1);
+  } finally {
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("buildPreInvocationReminder is short and keeps the override clause", () => {
   const t = buildPreInvocationReminder("Neon");
   assert.ok(t.includes('model="Neon"'));
