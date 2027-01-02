@@ -25,6 +25,9 @@ jobs:
         run: npm test
       - if: runner.os == 'Windows'
         run: npm run test:windows
-      - if: runner.os == 'Windows'
+      # Keep independent checks visible after an earlier failure; no step is
+      # allowed to ignore errors and no archive is published by this workflow.
+      - if: ${{ !cancelled() && runner.os == 'Windows' }}
         run: node --test test/coordinator.test.mjs test/delegation-policy.test.mjs test/turn-state.test.mjs test/usage.test.mjs test/process-lock.test.mjs
-      - run: npm run pack
+      - if: ${{ !cancelled() }}
+        run: npm run pack

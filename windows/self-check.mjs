@@ -12,7 +12,10 @@ export function capabilities({ platform, arch, release, ram, node, agy, sdk, pro
   const checked = [], pending = [], unsupported = [];
   const known = (ok, label) => (ok ? checked : unsupported).push(label);
   const observed = (ok, label) => (ok === true ? checked : pending).push(label);
-  known(supported, "Windows 11 24H2+（构建号 ≥ 26100），x64 或 ARM64");
+  if (supported) {
+    checked.push("Windows 构建号 ≥ 26100，x64 或 ARM64");
+    pending.push("是否为 Windows 11 24H2+ 桌面客户端系统（服务器也可使用同一构建号）");
+  } else unsupported.push("Windows 11 24H2+ 所需构建号 ≥ 26100，x64 或 ARM64");
   known(ram >= 8 * 1024 ** 3, "系统报告至少 8 GiB 内存");
   known(node >= 22, "本预览版推荐的 Node.js 22+");
   observed(agy, "找到本机 agy.exe");
@@ -36,14 +39,14 @@ export function capabilities({ platform, arch, release, ram, node, agy, sdk, pro
   observed(probe?.sendPattern, "发送候选控件提供 InvokePattern（未调用）");
   pending.push("账号是否具备 Tasks 权限、指定工作区是否已授权（本工具不读账号和目录）",
     "Neon/Helium 实际切换与读回", "空 Task 发送前的稳定会话身份、跨重启续接及独立复核隔离",
-    "客户端写入指定结果文件、产物完整性与 DONE 回收（本工具不写文件）");
+    "客户端写入指定结果文件、产物完整性与 DONE 回收（本工具不写任务文件）");
   if (!probe?.ok && windows) pending.push("请检查系统脚本策略及 PowerShell 5.1，勿绕过安全策略");
   if (probe?.partial === true) pending.push("UIA 只读检查未完整返回；不要视为功能不支持");
   const build = windows ? Number(release.split(".")[2]) : null;
   return { 工具: "GeminiDock Windows 只读自检 v1", Windows构建号: Number.isInteger(build) ? build : null,
     架构: ["arm64", "x64", "ia32"].includes(arch) ? arch : "其他", Node主版本: Number.isInteger(node) ? node : null,
     已确认: checked, 未确认: pending, 不支持或未达要求: unsupported,
-    说明: "仅核对环境和候选控件；未发送任务或写入文件，不能证明可派发。只需回传这份报告。" };
+    说明: "仅核对环境和候选控件；未发送任务或写入业务文件，不能证明可派发。系统可能初始化 PowerShell 缓存。只需回传这份报告。" };
 }
 async function present(file) { return file ? (await fs.stat(file).catch(() => null))?.isFile() === true : false; }
 export async function selfCheck(exe) {

@@ -13,8 +13,8 @@
 
 1. 将 ZIP 解压到一个全新目录。先手动打开已登录的官方 Gemini 客户端，只留一个主窗口，切到 Task。请勿把真实客户文件或涉及隐私的内容放在测试目录中。无需给本工具任何账号权限。
 2. 安装 Node.js 22+，然后双击解压目录内的 **windows → SelfCheck.cmd**。也可以在解压目录的 PowerShell 中运行 `node .\windows\self-check.mjs`。如果实际客户端进程不叫 Gemini，手动指定已核实的路径：`node .\windows\self-check.mjs --exe 'C:\实际安装位置\Gemini.exe'`。
-3. 窗口会打印一份中文 JSON 报告。**只需复制从第一个 `{` 到最后一个 `}` 的报告**。不需要附上命令、屏幕截图、聊天、账号、目录、UIA 配置或完整控件树。默认仅打印，不发送任务、不切换模型或会话、不触发授权、不写入文件、不访问网络。只读助手不获取账号、聊天正文、工作目录的值或窗口标题。若系统阻止脚本执行，请保留“未确认”，不要关闭安全策略。
-4. “已确认”只对应列出的环境/控件事实；“未确认”可能是控件未展开、不同语言、没有校准文件、系统策略或客户端缺少该能力，不能据此判定不支持；“不支持或未达要求”仅表示检测到的系统或运行环境不满足目标。第一次检查无需任何控件配置，部分项目未确认是正常的。手动展开界面、校准选择器后可再运行。只读检查不读取文件夹的实际内容或授权清单，不能证明 Gemini 已获授权，也不能证明文件一定能回写。
+3. 窗口会打印一份中文 JSON 报告。**只需复制从第一个 `{` 到最后一个 `}` 的报告**。不需要附上命令、屏幕截图、聊天、账号、目录、UIA 配置或完整控件树。默认仅打印，不发送任务、不切换模型或会话、不触发授权、不写入工作区、插件配置或任务文件、不访问网络。Windows 或 PowerShell 在新用户环境下可能自行初始化 AppData 或模块缓存，这不是诊断报告或业务记录。只读助手不获取账号、聊天正文、工作目录的值或窗口标题。若系统阻止脚本执行，请保留“未确认”，不要关闭安全策略。
+4. “已确认”只对应列出的环境/控件事实；Windows Server 与桌面版可共用构建号，构建号达标不能证明是 Windows 11 桌面环境；“未确认”可能是控件未展开、不同语言、没有校准文件、系统策略或客户端缺少该能力，不能据此判定不支持；“不支持或未达要求”仅表示检测到的系统或运行环境不满足目标。第一次检查无需任何控件配置，部分项目未确认是正常的。手动展开界面、校准选择器后可再运行。只读检查不读取文件夹的实际内容或授权清单，不能证明 Gemini 已获授权，也不能证明文件一定能回写。
 
 ## 初次安装
 
@@ -23,7 +23,7 @@
 ```powershell
 $plugin = Join-Path $env:USERPROFILE '.gemini\config\plugins\geminidock-panel'
 if (Test-Path -LiteralPath $plugin) { throw '先备份并移出旧插件，不要覆盖' }
-Expand-Archive -LiteralPath '.\geminidock-panel-0.5.3-win.5.zip' -DestinationPath $plugin
+Expand-Archive -LiteralPath '.\geminidock-panel-0.5.3-win.6.zip' -DestinationPath $plugin
 Set-Location -LiteralPath $plugin
 $agy = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 & $agy plugin validate . --strict

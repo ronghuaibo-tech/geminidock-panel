@@ -13,7 +13,7 @@ import { rpc } from "../windows/mcp.mjs";
 import { windowsWaitCommand, buildWaitCommand } from "../lib/delegation-policy.mjs";
 import { classifyCall } from "../lib/coordinator.mjs";
 import { probeTask } from "../lib/task-waiter.mjs";
-import { supportedWindows, processRunning, checkWindowsAcl, desktop } from "../lib/windows-native.mjs";
+import { supportedWindows, processRunning, checkWindowsAcl, desktop, nativePowerShell } from "../lib/windows-native.mjs";
 
 // Windows hosted runners may use a shared TEMP volume. Restrict just the
 // newly-created test directory, not an existing user or system directory.
@@ -21,7 +21,7 @@ async function privateFixture(t, prefix) {
   const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 4 }));
   if (process.platform === "win32") {
-    const exe = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const { exe, args, env } = nativePowerShell(os.homedir(), process.env);
     const script = `
       $ErrorActionPreference = 'Stop'
       $who = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -30,8 +30,13 @@ async function privateFixture(t, prefix) {
       $acl.SetAccessRuleProtection($true, $false)
       $rule = [Security.AccessControl.FileSystemAccessRule]::new($who, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
       $acl.AddAccessRule($rule)
-      Set-Acl -LiteralPath $env:TEST_TEMP_DIRECTORY -AclObject $acl`;
-    execFileSync(exe, ["-NoProfile", "-NonInteractive", "-Command", script], { env: { ...process.env, TEST_TEMP_DIRECTORY: dir }, stdio: "pipe" });
+      [IO.Directory]::SetAccessControl($env:TEST_TEMP_DIRECTORY, $acl)
+      $readback = [IO.Directory]::GetAccessControl($env:TEST_TEMP_DIRECTORY)
+      $rules = $readback.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+      if (!$readback.AreAccessRulesProtected -or $readback.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $who.Value -or
+          $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $who.Value -or
+          $rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') { throw 'fixture_acl_mismatch' }`;
+    execFileSync(exe, [...args, "-Command", script], { env: { ...env, TEST_TEMP_DIRECTORY: dir }, stdio: "pipe" });
   }
   return dir;
 }
@@ -217,25 +222,62 @@ test("Read-only report whitelists facts and never equates a visible control with
   const output = capabilities(input);
   assert.doesNotMatch(JSON.stringify(output), /PRIVATE|example\.invalid|UNSAFE_ID|SECRET/);
   assert.equal(output.不支持或未达要求.length, 0);
+  assert.match(output.已确认.join(" "), /Windows 构建号 ≥ 26100/);
+  assert.doesNotMatch(output.已确认.join(" "), /Windows 11/);
+  assert.match(output.未确认.join(" "), /Windows 11 24H2/);
   assert.match(output.已确认.join(" "), /InvokePattern/);
   assert.match(output.未确认.join(" "), /稳定会话身份.*写入指定结果文件/);
   assert.match(capabilities({ ...input, release: "10.0.19045" }).不支持或未达要求.join(" "), /24H2/);
 });
 
 test("Self-check runs without a profile, leaves cwd empty, and has no UIA actions or text access", async t => {
-  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "只读 自检 "));
-  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  // The shell itself can initialize AppData/Microsoft under a fresh profile.
+  // Keep its disposable profile separate from the empty user workspace.
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "只读 自检 "));
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 4 }));
+  const cwd = path.join(root, "工作区");
+  const home = path.join(root, "用户");
+  const local = path.join(home, "AppData", "Local");
+  const roaming = path.join(home, "AppData", "Roaming");
+  const data = path.join(home, ".gemini", "antigravity", "plugin_data", "geminidock-panel");
+  const userState = path.join(local, "GeminiDock");
+  for (const dir of [cwd, userState, roaming, data]) await fs.mkdir(dir, { recursive: true });
+  const sentinel = path.join(userState, "fixture.txt");
+  await fs.writeFile(sentinel, "unchanged", { flag: "wx" });
+  const before = await fs.stat(sentinel);
+  if (process.platform === "win32") {
+    // Compare shell initialization with a *different* fresh profile using the
+    // same merged home/AppData layout as the original CI failure. Only log
+    // presence flags, never the actual profile path or directory contents.
+    const control = path.join(root, "shell-only");
+    await fs.mkdir(control);
+    const { exe, args, env } = nativePowerShell(control, { ...process.env, USERPROFILE: control, LOCALAPPDATA: control, APPDATA: control });
+    execFileSync(exe, [...args, "-Command", "'{}' | ConvertFrom-Json | ConvertTo-Json -Compress"], { cwd: control, env, stdio: "pipe" });
+    const names = await fs.readdir(control);
+    t.diagnostic(`Shell-only profile initialization: AppData=${names.includes("AppData")}, Microsoft=${names.includes("Microsoft")}`);
+  }
   const script = fileURLToPath(new URL("../windows/self-check.mjs", import.meta.url));
   const input = execFileSync(process.execPath, [script, "--exe", "C:\\private-dir\\missing-offline-client.exe"], {
-    encoding: "utf8", cwd, env: { ...process.env, USERPROFILE: cwd, HOME: cwd, LOCALAPPDATA: cwd, APPDATA: cwd }
+    encoding: "utf8", cwd, env: { ...process.env, USERPROFILE: home, HOME: home, LOCALAPPDATA: local, APPDATA: roaming,
+      PLUGIN_DATA: data, GEMINI_APP_RUN_STATE_DIR: path.join(userState, "state") }
   });
   const output = JSON.parse(input);
   assert.doesNotMatch(input, /private-dir|missing-offline-client/);
   assert.ok(output.未确认.length > 0);
   if (process.platform === "win32") assert.match(output.已确认.join(" "), /PowerShell/);
   assert.deepEqual(await fs.readdir(cwd), []);
+  assert.deepEqual(await fs.readdir(data), []);
+  assert.deepEqual(await fs.readdir(path.join(home, ".gemini")), ["antigravity"]);
+  assert.deepEqual(await fs.readdir(path.join(home, ".gemini", "antigravity")), ["plugin_data"]);
+  assert.deepEqual(await fs.readdir(userState), ["fixture.txt"]);
+  assert.equal(await fs.readFile(sentinel, "utf8"), "unchanged");
+  const after = await fs.stat(sentinel);
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mtimeMs, before.mtimeMs);
   const ps = await fs.readFile(new URL("../windows/self-check.ps1", import.meta.url), "utf8");
-  assert.doesNotMatch(ps, /\.(Invoke|SetValue|Select|Toggle|SetFocus|Expand|ScrollIntoView|Realize)\(|\.Current\.(Name|Value|HelpText)|\.controls\.account|Get-Clipboard|Set-Content|Out-File|Add-Content|Start-Process/i);
+  assert.doesNotMatch(ps, /\.(Invoke|SetValue|Select|Toggle|SetFocus|Expand|ScrollIntoView|Realize)\(|\.Current\.(Name|Value|HelpText)|\.controls\.account|Get-Clipboard|Set-Content|Out-File|Add-Content|Start-Process|Invoke-WebRequest|Invoke-RestMethod|Net\.Http|Net\.WebClient/i);
+  const js = await fs.readFile(script, "utf8");
+  assert.doesNotMatch(js, /\bfetch\(|node:(?:http|https|net)|fs\.(?:writeFile|appendFile|mkdir|rm|rename|copyFile|unlink)\(/);
 });
 
 test("PowerShell input is read through the Console.In TextReader in every bridge", async () => {
@@ -254,6 +296,9 @@ test("Native Windows ACL recognizes private paths, rejects missing paths, and ve
   await fs.mkdir(sub);
   assert.equal(checkWindowsAcl([home], { privateData: true }), true);
   assert.equal(checkWindowsAcl([home, sub], { privateData: true }), true);
+  const example = path.join(sub, "测试 [文件].json");
+  await fs.writeFile(example, "{}", { flag: "wx" });
+  assert.equal(checkWindowsAcl([home, sub, example], { privateData: true }), true);
   assert.equal(checkWindowsAcl([home, path.join(sub, "missing")]), false);
   const exe = path.join(home, "offline-nonexistent-client.exe");
   await assert.rejects(desktop("probe", { exe }, { home }), /client_window_required/);
@@ -397,4 +442,13 @@ test("Creation and virtualized history selection pin just one immutable thread, 
   assert.match(ps, /FindItemByProperty[\s\S]*FindItemByProperty[\s\S]*VirtualizedItemPattern[\s\S]*\.Realize\(\)[\s\S]*Conversation \$rows\[0\][\s\S]*ScrollIntoView\(\)/);
   assert.match(ps, /\$creation = CreationReceipt\s+\$thread = \$creation\.id[\s\S]*VerifyThread\s+Click \$taskButton[\s\S]*VerifyThread\s+Click \$folderButton[\s\S]*VerifyThread\s+Click \$folderItem/);
   assert.match(ps, /VerifyWorkspace\s+Click \$selector[\s\S]*VerifyWorkspace\s+Click \$choice[\s\S]*VerifyTarget\s+\$action\.Invoke\(\)/);
+});
+
+test("Windows PowerShell uses the 5.1 system module directory, not the launching shell's module path", () => {
+  const home = "C:/Users/test";
+  const { env, exe } = nativePowerShell(home, { SystemRoot: "C:/Windows", USERPROFILE: home,
+    PSModulePath: "D:/unrelated/PowerShell/7/Modules", NODE_OPTIONS: "not-inherited" });
+  assert.equal(env.PSModulePath, path.win32.join(path.win32.dirname(exe), "Modules"));
+  assert.equal(path.win32.basename(exe), "powershell.exe");
+  assert.equal(env.NODE_OPTIONS, undefined);
 });

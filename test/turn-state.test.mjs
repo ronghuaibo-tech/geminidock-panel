@@ -17,9 +17,9 @@ async function setup(t) {
   const transcriptPath = path.join(root,"brain",id,".system_generated/logs/transcript.jsonl");
   await fs.mkdir(path.dirname(transcriptPath),{recursive:true});
   await saveSettingsPatch(dataDir,{autoDelegateHint:true,acknowledgeRisk:true});
-  const payload = {hostSurface:"app",conversationId:id,rootConversationId:id,transcriptPath,lastUserInput:"PRIVATE brief",workspacePaths:["/example"]};
+  const payload = {hostSurface:"app",conversationId:id,rootConversationId:id,transcriptPath,lastUserInput:"PRIVATE brief",workspacePaths:[path.join(root,"example")]};
   let syncs = 0;
-  const deps = {dataDir,sample:async()=>null,syncAccount:async ()=>{syncs++;}};
+  const deps = {dataDir,sample:async()=>null,syncAccount:async ({workspaces})=>{assert.deepEqual(workspaces,payload.workspacePaths);syncs++;}};
   const pre = (fields={},options={})=>runPreInvocation({...payload,invocationNum:0,...fields},{},{...deps,...options});
   return {dataDir,transcriptPath,id,payload,pre,deps,syncs:()=>syncs};
 }
