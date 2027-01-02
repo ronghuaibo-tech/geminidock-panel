@@ -14,8 +14,8 @@ import {
 import { TASK_JSON_MAX_BYTES } from "../lib/state-reader.mjs";
 import { runWaitTaskCli, waitTaskExitCode } from "../scripts/wait-task.mjs";
 
-const TASK_ID = "20261229-112028";
-const FILE_NAME = `${TASK_ID}-10342.json`;
+const TASK_ID = "20000102-020000";
+const FILE_NAME = `${TASK_ID}-44001.json`;
 const CLI_PATH = fileURLToPath(new URL("../scripts/wait-task.mjs", import.meta.url));
 const TERMINALS = ["done", "error", "failed", "timeout", "cancelled", "exited"];
 
@@ -101,7 +101,7 @@ test("state resolver reuses the actual paths export", () => {
 
 test("unsafe IDs fail before any probe or directory access", async (t) => {
   const fx = await fixture(t);
-  for (const taskId of [undefined, "", "../secret", "/tmp/x", `${TASK_ID}-10342`, `${TASK_ID}.json`, `${TASK_ID}\n`]) {
+  for (const taskId of [undefined, "", "../secret", "/tmp/x", `${TASK_ID}-44001`, `${TASK_ID}.json`, `${TASK_ID}\n`]) {
     let called = false;
     await assert.rejects(waitForTask({ taskId, probe: () => { called = true; } }), /invalid_task_id/);
     assert.equal(called, false);
@@ -112,9 +112,9 @@ test("unsafe IDs fail before any probe or directory access", async (t) => {
 test("probe opens only the matching metadata and omits private fields", async (t) => {
   const fx = await fixture(t);
   await fx.write({ prompt: "SECRET_PROMPT", brief: "SECRET_BRIEF", conv_id: "SECRET_CONV", error: "/secret/location", result_path: "/secret/result.md", app_state: "done" });
-  await fs.writeFile(path.join(fx.tasksDir, "20261229-000001-1.json"), "unreadable historical JSON");
-  await fs.mkdir(path.join(fx.tasksDir, "20261229-000002-2.json"));
-  await fs.symlink("/missing/history", path.join(fx.tasksDir, "20261229-000003-3.json"));
+  await fs.writeFile(path.join(fx.tasksDir, "20000102-000001-1.json"), "unreadable historical JSON");
+  await fs.mkdir(path.join(fx.tasksDir, "20000102-000002-2.json"));
+  await fs.symlink("/missing/history", path.join(fx.tasksDir, "20000102-000003-3.json"));
   const opened = [];
   const originalOpen = fs.open;
   fs.open = async (file, ...args) => { opened.push(file); return originalOpen(file, ...args); };
@@ -139,7 +139,7 @@ test("running, queued, missing PID and worker exit retain separate observations"
   await fx.write();
   assert.deepEqual(await probeTask({ taskId: TASK_ID, stateDir: fx.stateDir, isPidAlive: () => false }),
     observed("worker_exited", { taskStatus: "running", detail: "pid_not_alive" }));
-  for (const pid of [null, "10342", -1, 0, 2_147_483_648]) {
+  for (const pid of [null, "44001", -1, 0, 2_147_483_648]) {
     await fx.write({ pid });
     assert.equal((await probeTask({ taskId: TASK_ID, stateDir: fx.stateDir, isPidAlive: () => { throw new Error("invalid PID"); } })).status, "running");
   }
@@ -212,7 +212,7 @@ test("task identity and JSON shape are checked", async (t) => {
     await fs.writeFile(fx.file, JSON.stringify(raw));
     assert.equal((await probeTask({ taskId: TASK_ID, stateDir: fx.stateDir })).detail, "invalid_metadata");
   }
-  for (const raw of [{ status: "done" }, { task_id: "20261229-000001", status: "done" }]) {
+  for (const raw of [{ status: "done" }, { task_id: "20000102-000001", status: "done" }]) {
     await fs.writeFile(fx.file, JSON.stringify(raw));
     const result = await probeTask({ taskId: TASK_ID, stateDir: fx.stateDir });
     assert.equal(result.detail, "task_id_mismatch");
@@ -232,7 +232,7 @@ test("existing task JSON byte cap and regular-file guard are applied", async (t)
 test("multiple matching PID suffixes remain ambiguous", async (t) => {
   const fx = await fixture(t);
   await fx.write({ status: "done" });
-  await fs.writeFile(path.join(fx.tasksDir, `${TASK_ID}-10343.json`), JSON.stringify({ task_id: TASK_ID, status: "running" }));
+  await fs.writeFile(path.join(fx.tasksDir, `${TASK_ID}-44002.json`), JSON.stringify({ task_id: TASK_ID, status: "running" }));
   assert.equal((await probeTask({ taskId: TASK_ID, stateDir: fx.stateDir })).detail, "ambiguous_task_id");
 });
 
@@ -309,7 +309,7 @@ test("default wait locates once and freshly reads its target across metadata upd
   assert.equal(reads.directories.length, 1);
 
   await fs.writeFile(fx.file, "{invalid");
-  await fs.writeFile(path.join(fx.tasksDir, "20261229-000001-1.json"), "historical task");
+  await fs.writeFile(path.join(fx.tasksDir, "20000102-000001-1.json"), "historical task");
   await time.advance(5000);
   await waitForPoll(time);
   assert.equal(reads.directories.length, 1);
@@ -344,7 +344,7 @@ test("default wait relocates after its confirmed task file disappears", async (t
   await waitForPoll(time);
   assert.equal(reads.directories.length, 1);
 
-  const newFile = path.join(fx.tasksDir, `${TASK_ID}-10343.json`);
+  const newFile = path.join(fx.tasksDir, `${TASK_ID}-44002.json`);
   await fs.writeFile(newFile, JSON.stringify({ task_id: TASK_ID, status: "done" }));
   await time.advance(5000);
   const result = await promise;
@@ -361,13 +361,13 @@ test("default wait rejects changed task identity and subsequently relocates", as
   const time = new FakeTime();
   const promise = fakeWait(time, { stateDir: fx.stateDir });
   await waitForPoll(time);
-  await fx.write({ task_id: "20261229-000001", status: "done" });
+  await fx.write({ task_id: "20000102-000001", status: "done" });
   await time.advance(5000);
   await waitForPoll(time);
   assert.equal(reads.directories.length, 1);
 
   await fs.rename(fx.file, path.join(fx.root, "changed-identity.json"));
-  const newFile = path.join(fx.tasksDir, `${TASK_ID}-10343.json`);
+  const newFile = path.join(fx.tasksDir, `${TASK_ID}-44002.json`);
   await fs.writeFile(newFile, JSON.stringify({ task_id: TASK_ID, status: "done" }));
   await time.advance(5000);
   const result = await promise;
@@ -387,7 +387,7 @@ test("default wait relocates after the tasks directory is replaced", async (t) =
   await waitForPoll(time);
   await fs.rename(fx.tasksDir, path.join(fx.root, "previous-tasks"));
   await fs.mkdir(fx.tasksDir);
-  const newFile = path.join(fx.tasksDir, `${TASK_ID}-10343.json`);
+  const newFile = path.join(fx.tasksDir, `${TASK_ID}-44002.json`);
   await fs.writeFile(newFile, JSON.stringify({ task_id: TASK_ID, status: "done" }));
   await time.advance(5000);
   const result = await promise;

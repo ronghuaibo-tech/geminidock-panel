@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { fileURLToPath } from "node:url";
+import { isDirectEntry } from "../lib/platform.mjs";
 import { detectHostSurface, detectSessionKind, isSubagentContext, parseHookPayload } from "../lib/host-surface.mjs";
 import { isHookScopeVerified } from "../lib/hook-scope.mjs";
 import { resolvePluginDataDir } from "../lib/paths.mjs";
@@ -17,7 +17,7 @@ export async function runUsage(raw, env = process.env, options = {}) {
   return {}; // Never continue or retry a turn for metering.
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(import.meta.url)) {
   try {
     let raw = "";
     process.stdin.setEncoding("utf8");

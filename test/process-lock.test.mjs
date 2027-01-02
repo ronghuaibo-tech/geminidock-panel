@@ -84,16 +84,16 @@ test("process lock reclaims dead PID rows and yields to a live choosing process"
     const directory = path.join(root, ".sample.lock");
     await fs.mkdir(directory);
     const stale = path.join(directory, `${dead.pid}-${"a".repeat(32)}`);
-    await fs.symlink("choosing", stale);
-    await fs.symlink("1", `${stale}.pending`);
+    await fs.writeFile(stale, "", { flag: "wx" });
+    await fs.writeFile(`${stale}.pending`, "1", { flag: "wx" });
     assert.equal((await withProcessLock(root, "sample", async () => "recovered")).value, "recovered");
     assert.deepEqual(await fs.readdir(directory), []);
     const live = path.join(directory, `${process.pid}-${"b".repeat(32)}`);
-    await fs.symlink("choosing", live);
+    await fs.writeFile(live, "", { flag: "wx" });
     const started = Date.now();
     assert.deepEqual(await withProcessLock(root, "sample", async () => assert.fail("live chooser owns the turn")), { acquired: false });
     assert.ok(Date.now() - started < 1000);
-    assert.equal(await fs.readlink(live), "choosing");
+    assert.equal(await fs.readFile(live, "utf8"), "");
     await fs.unlink(live);
     assert.equal((await withProcessLock(root, "sample", async () => "retried")).value, "retried");
     // An unreadable live row must remain a conservative busy result.
@@ -105,6 +105,57 @@ test("process lock reclaims dead PID rows and yields to a live choosing process"
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("portable lock publishes a regular ticket without symbolic-link privileges", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-普通用户 锁-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const directory = path.join(root, ".portable.lock");
+  const result = await withProcessLock(root, "portable", async () => {
+    const entries = await fs.readdir(directory);
+    assert.equal(entries.length, 1);
+    const file = path.join(directory, entries[0]);
+    const stat = await fs.lstat(file);
+    assert.equal(stat.isFile(), true);
+    assert.equal(stat.isSymbolicLink(), false);
+    assert.match(await fs.readFile(file, "utf8"), /^[1-9]\d*$/);
+    const competing = await withProcessLock(root, "portable", async () => assert.fail("second owner entered"));
+    assert.deepEqual(competing, { acquired: false });
+    return "exclusive";
+  });
+  assert.deepEqual(result, { acquired: true, value: "exclusive" });
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
+test("portable lock refuses malformed, oversized and incomplete live tickets", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-lock-invalid-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const directory = path.join(root, ".sample.lock");
+  await fs.mkdir(directory);
+  const live = path.join(directory, `${process.pid}-${"c".repeat(32)}`);
+  for (const value of ["", "choosing", "0", "-1", "1.5", "1e3", "1\n", "9007199254740992", "9".repeat(4096)]) {
+    await fs.writeFile(live, value);
+    const attempt = await withProcessLock(root, "sample", async () => assert.fail("invalid live ticket must block"));
+    assert.deepEqual(attempt, { acquired: false });
+    assert.equal(await fs.readFile(live, "utf8"), value);
+  }
+  await fs.unlink(live);
+  assert.equal((await withProcessLock(root, "sample", async () => true)).acquired, true);
+});
+
+test("legacy macOS symlink tickets remain respected during an upgrade", { skip: process.platform === "win32" }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-lock-legacy-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const directory = path.join(root, ".legacy.lock");
+  await fs.mkdir(directory);
+  const live = path.join(directory, `${process.pid}-${"d".repeat(32)}`);
+  for (const value of ["choosing", "1"]) {
+    await fs.symlink(value, live);
+    assert.deepEqual(await withProcessLock(root, "legacy", async () => assert.fail("legacy owner is live")), { acquired: false });
+    assert.equal(await fs.readlink(live), value);
+    await fs.unlink(live);
+  }
+  assert.equal((await withProcessLock(root, "legacy", async () => true)).acquired, true);
 });
 
 test("account synchronization shares a cross-process lock and resets the account once", { timeout: 10000 }, async () => {

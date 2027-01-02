@@ -15,7 +15,7 @@ import { saveSettingsPatch } from "../lib/settings.mjs";
 
 const APP_PAYLOAD = {
   source: "startup",
-  transcript_path: "/Users/u/.gemini/antigravity/conversations/abcbrains=bqdxw75w.jsonl",
+  transcript_path: "/Users/u/.gemini/antigravity/conversations/fixture-session.jsonl",
   cwd: "/Users/u/project",
   prompt: "SECRET user text"
 };
@@ -175,7 +175,7 @@ test("observation log never records payload values", async () => {
     const raw = await fs.readFile(path.join(dataDir, "hook-observations.jsonl"), "utf8");
     assert.ok(!raw.includes("SECRET"));
     assert.ok(!raw.includes("secret-project"));
-    assert.ok(!raw.includes("abcbrains"));
+    assert.ok(!raw.includes("fixture-session"));
     assert.ok(raw.includes('"hasConversationId":true'));
     assert.ok(raw.includes('"transcript_path"'), "key names are recorded for M0-5 evidence");
   } finally {
@@ -280,7 +280,7 @@ test("an expired confirmation asks the user once per request, then confirming re
     await fs.writeFile(file, JSON.stringify({ ...saved, riskAcknowledgementVersion: 1 }));
     let syncs = 0;
     const deps = { dataDir, syncAccount: async () => { syncs += 1; } };
-    const payload = { ...APP_PAYLOAD, conversationId: "a1", lastUserInput: "按照问题清单开始整改", workspacePaths: ["/Users/u/project"] };
+    const payload = { ...APP_PAYLOAD, conversationId: "a1", lastUserInput: "核对合成测试样例", workspacePaths: ["/Users/u/project"] };
     const pre = (extra) => runPreInvocation(JSON.stringify({ ...payload, ...extra }), {}, deps);
     const textOf = (out) => out.injectSteps[0].systemMessage.systemMessage;
 

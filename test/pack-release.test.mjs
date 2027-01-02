@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 
 const sourceScript = fileURLToPath(new URL("../scripts/pack-release.mjs", import.meta.url));
 const releaseFiles = [
+  "windows/SelfCheck.cmd", "windows/self-check.mjs", "windows/self-check.ps1",
+  "windows/cli.mjs", "windows/core.mjs", "windows/mcp.mjs", "windows/desktop.ps1", "docs/Windows.md",
   "plugin.json", "hooks.json", "package.json", "README.md", "LICENSE", "SECURITY-AUDIT.md",
   "assets/logo.svg", "hooks/session-start.mjs", "lib/main.mjs", "test/fixture.test.mjs",
   "sidecars/panel/sidecar.json", "sidecars/panel/server.mjs", "sidecars/panel/index.html",
@@ -61,7 +63,7 @@ with zipfile.ZipFile(sys.argv[2]) as archive:
 `;
 
 function inspect(root, output) {
-  const result = spawnSync("python3", ["-I", "-c", inspectZip, root, output], {
+  const result = spawnSync(process.platform === "win32" ? "python" : "python3", ["-I", "-X", "utf8", "-c", inspectZip, root, output], {
     cwd: root, encoding: "utf8", timeout: 20_000
   });
   assert.equal(result.status, 0, result.stderr);
@@ -135,4 +137,18 @@ test("default releases have unique names and failed builds leave no output or te
   assert.match(failed.stderr, /symlink_release_entry/);
   await assert.rejects(fs.stat(path.join(root, "unsafe.zip")), { code: "ENOENT" });
   assert.ok(!(await fs.readdir(root)).some((name) => name.startsWith(".geminidock-panel-")));
+});
+
+test("public documents omit historical conversation identifiers and raw local startup logs", async () => {
+  const root = path.resolve(path.dirname(sourceScript), "..");
+  for (const name of releaseFiles.filter(file => file.endsWith(".md"))) {
+    const document = await fs.readFile(path.join(root, name), "utf8");
+    assert.doesNotMatch(document, /\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|^\[sidecar\] listening on |^=== sidecar .* started at |\b20(?:2[0-9]|[3-9][0-9])\d{4}-\d{6}\b/im, name);
+  }
+});
+
+
+test("Hook scope documentation contains no historic observation clock values", async () => {
+  const scope = await fs.readFile(new URL("../lib/hook-scope.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(scope, /\b\d{1,2}:\d{2}:\d{2}\b|\bCST\b/);
 });

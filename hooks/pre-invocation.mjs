@@ -9,9 +9,9 @@
  * yields `{}` (never blocks the turn). Observations are recorded with
  * `event: "PreInvocation"` so M0-5 reporting can tell them apart.
  */
-import { fileURLToPath } from "node:url";
+import { isDirectEntry } from "../lib/platform.mjs";
 import os from "node:os";
-import { syncAccount } from "../lib/account.mjs";
+import { syncAccountForHook } from "../lib/account.mjs";
 import { buildPolicyHint, CONFIRM_RISK_TEXT } from "../lib/delegation-policy.mjs";
 import { decideHint, recentSteps } from "../lib/turn-state.mjs";
 import { conversationId } from "../lib/host-surface.mjs";
@@ -74,7 +74,7 @@ export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
     try {
       const workspaces = normalizeWorkspacePaths(payload.workspacePaths ?? payload.workspace_paths);
       if (workspaces.length > 0) {
-        const sync = deps.syncAccount ?? syncAccount;
+        const sync = deps.syncAccount ?? syncAccountForHook;
         await sync({
           dataDir,
           stateDir: resolveGeminiDockStateDir(env),
@@ -134,8 +134,7 @@ function readStdin(timeoutMs = 1500) {
 }
 
 function isDirectRun() {
-  const self = fileURLToPath(import.meta.url);
-  return Boolean(process.argv[1]) && process.argv[1] === self;
+  return isDirectEntry(import.meta.url);
 }
 
 async function main() {

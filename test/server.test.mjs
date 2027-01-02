@@ -12,16 +12,16 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeStateDir, largeResult } from "./helpers.mjs";
 import { createHandlers } from "../sidecars/panel/server.mjs";
 import { withProcessLock } from "../lib/process-lock.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = path.join(PLUGIN_ROOT, "sidecars", "panel", "server.mjs");
-const SDK_LOADER = path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "register_loader.js");
+const SDK_LOADER = process.env.GEMINIDOCK_SDK_LOADER || path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "register_loader.js");
 const SDK_AVAILABLE = existsSync(SDK_LOADER);
-const SKIP_NO_SDK = SDK_AVAILABLE ? false : "sidecar_sdk not installed (bundled with the Antigravity App on macOS)";
+const SKIP_NO_SDK = SDK_AVAILABLE ? false : "sidecar_sdk not installed (requires the Antigravity App)";
 const TOKEN = "ui-token-for-tests";
 const manifestVersion = (name) => JSON.parse(readFileSync(path.join(PLUGIN_ROOT, name), "utf8")).version;
 
@@ -37,7 +37,7 @@ function freePort() {
 }
 
 function startServer(env, { withLoader = true } = {}) {
-  const args = withLoader ? ["--import", `file://${SDK_LOADER}`, SERVER] : [SERVER];
+  const args = withLoader ? ["--import", pathToFileURL(SDK_LOADER).href, SERVER] : [SERVER];
   const child = spawn(process.execPath, args, {
     env: { PATH: process.env.PATH, LANG: "en_US.UTF-8", ...env },
     stdio: ["ignore", "pipe", "pipe"]
@@ -72,6 +72,15 @@ function baseEnv(overrides) {
   return {
     HOME: overrides.home,
     TMPDIR: overrides.home,
+    ...(process.platform === "win32" ? {
+      USERPROFILE: overrides.home,
+      LOCALAPPDATA: path.join(overrides.home, "AppData", "Local"),
+      APPDATA: path.join(overrides.home, "AppData", "Roaming"),
+      TEMP: overrides.home,
+      TMP: overrides.home,
+      SystemRoot: process.env.SystemRoot,
+      ComSpec: process.env.ComSpec
+    } : {}),
     PLUGIN_DATA: path.join(overrides.home, "plugin_data", "geminidock-panel"),
     GEMINI_APP_RUN_STATE_DIR: overrides.stateDir,
     ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1",
@@ -114,8 +123,29 @@ function postChunked(port, route, chunk, count, { prefix = "", suffix = "" } = {
 }
 
 test("plugin.json and package.json carry the same version", () => {
-  assert.match(manifestVersion("plugin.json"), /^\d+\.\d+\.\d+$/);
+  assert.match(manifestVersion("plugin.json"), /^\d+\.\d+\.\d+(?:-win\.\d+)?$/);
   assert.equal(manifestVersion("package.json"), manifestVersion("plugin.json"));
+});
+
+test("inspect accepts same-second task IDs and rejects PID suffixes and unsafe paths without reaching the reader", async () => {
+  const seen = [];
+  const handlers = createHandlers({
+    Response, home: os.tmpdir(), dataDir: os.tmpdir(), stateDir: os.tmpdir(),
+    reader: { inspectTask: async (taskId) => {
+      seen.push(taskId);
+      return { found: true, task: { taskId } };
+    } }
+  });
+  const inspect = handlers["/api/tasks/inspect"];
+  const valid = ["20000102-020000", "20000102-020000-01", "20000102-020000-99"];
+  for (const taskId of valid) {
+    const result = await inspect({ taskId });
+    assert.equal(result.task.taskId, taskId);
+  }
+  for (const taskId of ["20000102-020000-44001", "20000102-020000-01-44001", "../secret", "C:\\private", "20000102-020000.json", null]) {
+    assert.equal((await inspect({ taskId })).status, 400);
+  }
+  assert.deepEqual(seen, valid);
 });
 
 test("state API reports the last delivered hint even behind many skips", async (t) => {
@@ -163,8 +193,8 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
   const fx = await makeStateDir({
     tasks: [
-      { id: "20261229-112028", result: "状态: ok\n完成\nDONE\n", mtime: 1798514470 },
-      { id: "20261229-111453", pid: 9507, status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null, mtime: 1798514170 }
+      { id: "20000102-020000", result: "状态: ok\n完成\nDONE\n", mtime: 946778420 },
+      { id: "20000102-010000", pid: 44003, status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null, mtime: 946774820 }
     ],
     pool: { conversations: { a: { status: "idle", busy_pid: 0 }, b: { status: "busy", busy_pid: 7 } } }
   });
@@ -230,7 +260,7 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       assert.equal(s.delegation.enabled, false);
       assert.equal(s.delegation.execution, "agent-dispatch");
       assert.equal(s.scanLimited, false);
-      assert.equal(s.currentTask.taskId, "20261229-112028");
+      assert.equal(s.currentTask.taskId, "20000102-020000");
       assert.equal(s.currentTask.displayState, "finished");
       assert.equal(s.currentTask.resultPreview, "状态: ok\n完成\nDONE");
       assert.equal(s.recentTasks.length, 1);
@@ -252,8 +282,8 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       const scoped = await post(port, "/api/state", { workspaces: [fx.projectDir] });
       assert.equal(scoped.status, 200);
       assert.equal(scoped.json.workspaceScoped, true);
-      assert.equal(scoped.json.currentTask.taskId, "20261229-112028");
-      const other = await post(port, "/api/state", { workspaces: ["/tmp/not-a-real-workspace-xyz"] });
+      assert.equal(scoped.json.currentTask.taskId, "20000102-020000");
+      const other = await post(port, "/api/state", { workspaces: [path.join(home, "not-a-real-workspace-xyz")] });
       assert.equal(other.json.workspaceScoped, true);
       assert.equal(other.json.currentTask, null);
       assert.deepEqual(other.json.recentTasks, []);
@@ -265,7 +295,8 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
         const result = await post(port, "/api/account/sync", body);
         assert.equal(result.status, 400, body);
       }
-      for (const workspaces of ["/tmp", null, [null], ["relative"], ["file://remote/tmp"], ["file:///tmp/%ZZ"], ["/tmp/\0x"], Array(21).fill("/tmp")]) {
+      const invalidAuthority = process.platform === "win32" ? "file://remote/" : "file://remote/tmp";
+      for (const workspaces of [home, null, [null], ["relative"], [invalidAuthority], ["file:///tmp/%ZZ"], [`${home}\0x`], Array(21).fill(home)]) {
         for (const route of ["/api/state", "/api/account/sync"]) {
           const result = await post(port, route, { workspaces });
           assert.equal(result.status, 400, `${route} ${JSON.stringify(workspaces)}`);
@@ -285,9 +316,9 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
 
     await t.test("inspect validates ids and returns 404 for unknown tasks", async () => {
       assert.equal((await post(port, "/api/tasks/inspect", { taskId: "../../x" })).status, 400);
-      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20261229-112028-10342" })).status, 400);
-      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20261229-999999" })).status, 404);
-      const ok = await post(port, "/api/tasks/inspect", { taskId: "20261229-111453" });
+      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20000102-020000-44001" })).status, 400);
+      assert.equal((await post(port, "/api/tasks/inspect", { taskId: "20000102-999999" })).status, 404);
+      const ok = await post(port, "/api/tasks/inspect", { taskId: "20000102-010000" });
       assert.equal(ok.status, 200);
       assert.equal(ok.json.task.displayState, "failed");
       assert.ok(!ok.text.includes("/Users/demo"));
@@ -373,29 +404,32 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       const initial = await post(port, "/api/state", {});
       assert.equal(initial.json.account.alias, null, "no account_config in the temp HOME");
 
-      const cfgDir = path.join(home, "Library", "Application Support", "com.google.GeminiMacOS");
-      await fs.mkdir(cfgDir, { recursive: true });
-      const cfg = path.join(cfgDir, "account_config");
-      await fs.writeFile(cfg, Buffer.from([0x22, 0x05, ...Buffer.from("user1")]));
+      const windows = process.platform === "win32";
+      const alias = n => windows ? `win-${String(n).repeat(24)}` : `user${n}`;
+      const cfg = windows ? path.join(fx.stateDir, "active-account.json") :
+        path.join(home, "Library", "Application Support", "com.google.GeminiMacOS", "account_config");
+      await fs.mkdir(path.dirname(cfg), { recursive: true });
+      const setAlias = n => fs.writeFile(cfg, windows ? JSON.stringify({ account: alias(n) }) : Buffer.from([0x22, 0x05, ...Buffer.from(alias(n))]));
+      await setAlias(1);
       const s1 = await post(port, "/api/state", {});
-      assert.equal(s1.json.account.alias, "user1");
+      assert.equal(s1.json.account.alias, alias(1));
       assert.equal(s1.json.account.changed, false);
 
       const sync1 = await post(port, "/api/account/sync", { workspaces: [fx.projectDir], rebuild: false });
       assert.equal(sync1.status, 200);
-      assert.equal(sync1.json.alias, "user1");
+      assert.equal(sync1.json.alias, alias(1));
       assert.equal(sync1.json.changed, false);
       assert.ok(sync1.json.prepared && sync1.json.prepared.needed === true && sync1.json.prepared.error === "cli_not_found");
 
-      await fs.writeFile(cfg, Buffer.from([0x22, 0x05, ...Buffer.from("user2")]));
+      await setAlias(2);
       const s2 = await post(port, "/api/state", {});
-      assert.equal(s2.json.account.alias, "user2");
-      assert.equal(s2.json.account.previousAlias, "user1");
+      assert.equal(s2.json.account.alias, alias(2));
+      assert.equal(s2.json.account.previousAlias, alias(1));
       assert.equal(s2.json.account.changed, true);
 
       const sync2 = await post(port, "/api/account/sync", { workspaces: [fx.projectDir], rebuild: false });
       assert.equal(sync2.json.changed, true);
-      assert.equal(sync2.json.previousAlias, "user1");
+      assert.equal(sync2.json.previousAlias, alias(1));
       assert.equal(sync2.json.poolReset.reset, true);
       assert.ok(sync2.json.poolReset.removed >= 1);
       assert.ok(Array.isArray(sync2.json.sideEffects));
@@ -406,10 +440,11 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       assert.ok(results.every((r) => r.status === 200));
     });
 
-    await t.test("SIGTERM shuts down cleanly with exit 0", async () => {
+    await t.test("native process termination shuts down the server", async () => {
       proc.child.kill("SIGTERM");
-      const { code } = await Promise.race([proc.exited, new Promise((r) => setTimeout(() => r({ code: "timeout" }), 5000))]);
-      assert.equal(code, 0);
+      const { code, signal } = await Promise.race([proc.exited, new Promise((r) => setTimeout(() => r({ code: "timeout" }), 5000))]);
+      if (process.platform === "win32") assert.equal(signal, "SIGTERM");
+      else assert.equal(code, 0);
     });
   } finally {
     if (proc.child.exitCode === null) proc.child.kill("SIGKILL");
@@ -461,14 +496,14 @@ test("state API exposes a truncated task scan to clients", async (t) => {
   assert.deepEqual(result.recentTasks, []);
 });
 
-test("large result files are previewed from the tail through the API", { skip: SKIP_NO_SDK }, async () => {
+test("same-second (-01) large result files are previewed from the tail through the API", { skip: SKIP_NO_SDK }, async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: largeResult({ lines: 4000 }) }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000-01", result: largeResult({ lines: 4000 }) }] });
   const port = await freePort();
   const proc = startServer(baseEnv({ home, port, stateDir: fx.stateDir }));
   try {
     await proc.waitReady();
-    const r = await post(port, "/api/tasks/inspect", { taskId: "20261229-112028" });
+    const r = await post(port, "/api/tasks/inspect", { taskId: "20000102-020000-01" });
     assert.equal(r.status, 200);
     assert.equal(r.json.task.resultPreviewTruncated, true);
     assert.ok(Buffer.byteLength(r.json.task.resultPreview) <= 8192);

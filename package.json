@@ -1,6 +1,6 @@
 {
   "name": "geminidock-panel",
-  "version": "0.5.2",
+  "version": "0.5.3-win.5",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -12,6 +12,7 @@
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
+    "test:windows": "node --test test/windows-platform.test.mjs test/windows-workspaces.test.mjs test/windows-core.test.mjs test/panel-ui.test.mjs test/server.test.mjs test/plugin-reload.test.mjs",
     "validate": "agy plugin validate . --strict",
     "m0:report": "node scripts/m0-report.mjs",
     "pack": "node scripts/pack-release.mjs"

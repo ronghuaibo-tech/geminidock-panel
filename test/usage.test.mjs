@@ -28,7 +28,7 @@ test("real transcript shape: no extra sampling during tool loops, no data leakag
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"gdp-usage-")));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const dir = path.join(root,"plugin_data/geminidock-panel");
-  const id = "test-main"; const tid="20270101-190231";
+  const id = "test-main"; const tid="20000103-050000";
   const transcriptPath=path.join(root,"brain",id,".system_generated/logs/transcript.jsonl");
   const env={PLUGIN_DATA:dir}; const model="gemini-4-neon-low";
   const p={hostSurface:"app",conversationId:id,transcriptPath,modelName:model,lastUserInput:"PRIVATE text"};

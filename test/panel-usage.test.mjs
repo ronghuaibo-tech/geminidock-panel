@@ -9,7 +9,7 @@ import { createUsageReader, publicRequest, validConversation } from "../lib/pane
 
 const sample = (at,remaining,reset=8000) => ({at, account:"PRIVATE",values:{"gemini-5h":{remaining,reset,debug:"PRIVATE"}, other:{remaining:0}}});
 const record = () => ({startedAt:100,finishedAt:200,request:"PRIVATE",generations:2,input:"PRIVATE",
-  blocked:{command:1,status:2},taskIds:["20270102-163017","PRIVATE"],models:["gemini-4-neon-low","/PRIVATE"],
+  blocked:{command:1,status:2},taskIds:["20000104-040000","PRIVATE"],models:["gemini-4-neon-low","/PRIVATE"],
   before:sample(101,1),after:sample(201,.985),quotaUsedPoints:{"gemini-5h":50},
   tokens:{input_tokens:{sum:123,samples:2},output_tokens:{sum:23,samples:1}}});
 

@@ -285,6 +285,7 @@
   }
 
   function outcomeLabel(v) {
+    if (v === "pass" || v === "fail") return v.toUpperCase();
     return v === "ok" || v === "partial" || v === "blocked" ? v : "自报状态未知";
   }
 
@@ -374,13 +375,24 @@
     return [el("dt", { text: term }), dd];
   }
 
+  const windows = typeof navigator !== "undefined" && /^(?:Win|Windows)/i.test(navigator.userAgentData?.platform || navigator.platform || "");
+
   function uriToPath(uri) {
     try {
       if (typeof uri !== "string" || !/^file:\/\//i.test(uri)) return null;
       const u = new URL(uri);
-      if (u.protocol !== "file:" || (u.hostname && u.hostname !== "localhost")) return null;
+      if (u.protocol !== "file:" || u.search || u.hash || /%2f/i.test(u.pathname)) return null;
       const p = decodeURIComponent(u.pathname);
-      return p && p.startsWith("/") && !p.includes("\0") ? p : null;
+      if (!p || !p.startsWith("/") || p.includes("\0")) return null;
+      if (u.hostname && u.hostname !== "localhost") {
+        if (!windows || /%5c/i.test(u.pathname) || !/^\/[^/]+/.test(p)) return null;
+        return `\\\\${u.hostname}${p.replaceAll("/", "\\")}`;
+      }
+      if (windows && /^\/[a-z]:\//i.test(p)) {
+        if (/%5c/i.test(u.pathname)) return null;
+        return p.slice(1).replaceAll("/", "\\");
+      }
+      return windows ? null : p;
     } catch {
       return null;
     }
@@ -399,7 +411,12 @@
         signal?.addEventListener("abort", onAbort, { once: true });
       });
       const uris = await Promise.race([window.sidecar.getWorkspaceUris(), unavailable]);
-      return [...new Set((Array.isArray(uris) ? uris : []).map(uriToPath).filter(Boolean))];
+      const unique = new Map();
+      for (const value of (Array.isArray(uris) ? uris : []).map(uriToPath).filter(Boolean)) {
+        const key = windows ? value.replace(/\\+$/, "").toLowerCase() : value;
+        if (!unique.has(key)) unique.set(key, value);
+      }
+      return [...unique.values()];
     } catch {
       return [];
     } finally {
@@ -409,7 +426,7 @@
   }
 
   function baseName(p) {
-    return String(p).split("/").filter(Boolean).pop() || p;
+    return String(p).split(windows ? /[\\/]/ : "/").filter(Boolean).pop() || p;
   }
 
   /* ------------------------------------------------------------------ */
@@ -569,7 +586,7 @@
       resultNodes.push(badge(`结果文件不可读取（${task.resultUnavailableReason}）`, "warn"));
     } else {
       resultNodes.push(task.doneMarkerObserved ? badge("检测到 DONE", "ok") : badge("未检测到 DONE", "neutral"));
-      resultNodes.push(badge(`自报状态 ${outcomeLabel(task.reportedOutcome)}`, task.reportedOutcome === "partial" || task.reportedOutcome === "blocked" ? "warn" : "neutral"));
+      resultNodes.push(badge(`自报状态 ${outcomeLabel(task.reportedOutcome)}`, task.reportedOutcome === "fail" ? "err" : task.reportedOutcome === "partial" || task.reportedOutcome === "blocked" ? "warn" : "neutral"));
       resultNodes.push(
         task.qualityDowngraded === null ? badge("降级标记 未知", "neutral") : task.qualityDowngraded ? badge("自动自检降级", "warn") : badge("无降级标记", "neutral")
       );
@@ -593,11 +610,10 @@
     }
 
     els.currentTask.append(el("dl", { class: "kv" }, rows.flat()));
-    els.currentMeta.textContent = task.taskUpdatedAt
-      ? `记录更新 ${fmtWhen(task.taskUpdatedAt / 1000)}`
-      : task.finishedAt
-        ? `结束于 ${task.finishedAt.replace("T", " ")}`
-        : "";
+    els.currentMeta.textContent = [
+      task.finishedAt ? `结束于 ${task.finishedAt.replace("T", " ")}` : "",
+      task.taskUpdatedAt ? `记录更新 ${fmtWhen(task.taskUpdatedAt / 1000)}` : ""
+    ].filter(Boolean).join(" · ");
 
     // Preview (server-limited tail).
     if (task.resultAvailable && task.resultPreview) {
@@ -853,7 +869,7 @@
       const res = await api("/api/tasks/inspect", { taskId });
       if (generation !== workspaceGeneration) return;
       renderTask(res.task);
-      els.currentMeta.textContent = `手动读取 · ${res.task.taskId}`;
+      els.currentMeta.textContent = [`手动读取 · ${res.task.taskId}`, els.currentMeta.textContent].filter(Boolean).join(" · ");
     } catch (e) {
       if (generation === workspaceGeneration) toast(`读取失败：${reasonLabel(e.code)}`);
     }

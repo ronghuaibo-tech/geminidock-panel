@@ -16,7 +16,7 @@ import { isSafeTaskId, taskIdFromFileName } from "../lib/paths.mjs";
 import { normalizeWorkspacePaths } from "../lib/workspaces.mjs";
 
 test("task caches evict old entries and inspect can retrieve a task outside the newest 500", async (t) => {
-  const tasks = Array.from({ length: 520 }, (_, i) => ({ id: `20261229-${100000 + i}`, mtime: 1798510000 + i }));
+  const tasks = Array.from({ length: 520 }, (_, i) => ({ id: `20000102-${100000 + i}`, mtime: 946771200 + i }));
   const fx = await makeStateDir({ tasks });
   t.after(() => fx.cleanup());
   const reader = createSnapshotReader({ stateDir: fx.stateDir });
@@ -29,7 +29,7 @@ test("task caches evict old entries and inspect can retrieve a task outside the 
 });
 
 test("task cache also evicts on its source-byte budget", async (t) => {
-  const tasks = Array.from({ length: 40 }, (_, i) => ({ id: `20261229-${100000 + i}`, prompt: "x".repeat(240000), mtime: 1798510000 + i }));
+  const tasks = Array.from({ length: 40 }, (_, i) => ({ id: `20000102-${100000 + i}`, prompt: "x".repeat(240000), mtime: 946771200 + i }));
   const fx = await makeStateDir({ tasks });
   t.after(() => fx.cleanup());
   const reader = createSnapshotReader({ stateDir: fx.stateDir });
@@ -41,18 +41,20 @@ test("task cache also evicts on its source-byte budget", async (t) => {
 });
 
 test("task id validation and file-name parsing", () => {
-  assert.equal(isSafeTaskId("20261229-112028"), true);
-  for (const bad of ["../etc/passwd", "20261229-112028-10342", "", "abc", "20261229-11202", "20261229-112028.json", "/tmp/x"]) {
+  assert.equal(isSafeTaskId("20000102-020000"), true);
+  for (const bad of ["../etc/passwd", "20000102-020000-44001", "", "abc", "20000102-11202", "20000102-020000.json", "/tmp/x"]) {
     assert.equal(isSafeTaskId(bad), false, bad);
   }
-  assert.equal(taskIdFromFileName("20261229-112028-10342.json"), "20261229-112028");
+  assert.equal(taskIdFromFileName("20000102-020000-44001.json"), "20000102-020000");
   assert.equal(taskIdFromFileName("evil.json"), null);
-  assert.equal(taskIdFromFileName("20261229-112028.json"), null);
+  assert.equal(taskIdFromFileName("20000102-020000.json"), null);
 });
 
 test("model normalisation only recognises Neon / Helium", () => {
   assert.equal(normalizeModelTier("Helium, Choose model"), "Helium");
-  assert.equal(normalizeModelTier("neon"), "Neon");
+  for (const value of ["neon", "NEON", "NeOn, Choose model"]) assert.equal(normalizeModelTier(value), "Neon");
+  assert.equal(normalizeModelTier("hELIUm"), "Helium");
+  assert.equal(normalizeModelTier("Neon / Helium"), null);
   assert.equal(normalizeModelTier("Gemini 3 Pro"), null);
   assert.equal(normalizeModelTier(""), null);
 });
@@ -62,6 +64,9 @@ test("error sanitisation strips absolute paths and caps length", () => {
   assert.ok(!s.includes("/Users/demo"));
   assert.ok(s.includes("<路径>"));
   assert.ok(s.length <= 160);
+  for (const value of [String.raw`C:\Users\小 明\private`, String.raw`\\server\share\private`, "D:/work/private"]) {
+    assert.equal(sanitizeErrorText(`error: ${value}`), "error: <路径>");
+  }
   assert.equal(sanitizeErrorText(""), null);
   assert.equal(sanitizeErrorText("文件：/用户/项目「/临时/目录」"), "文件：<路径>「<路径>」");
   assert.equal(sanitizeErrorText("槽位 1/1 https://example.invalid/a"), "槽位 1/1 https://example.invalid/a");
@@ -97,7 +102,7 @@ test("preview keeps at most N trailing lines", () => {
 
 test("DTO is a strict whitelist: no prompt / brief / conv_id / absolute paths", async () => {
   const fx = await makeStateDir({
-    tasks: [{ id: "20261229-112028", result: "状态: ok\n完成\nDONE\n", dir_secret: "x" }],
+    tasks: [{ id: "20000102-020000", result: "状态: ok\n完成\nDONE\n", dir_secret: "x" }],
     pool: SAMPLE_POOL
   });
   try {
@@ -110,7 +115,7 @@ test("DTO is a strict whitelist: no prompt / brief / conv_id / absolute paths", 
     for (const secret of [SECRET_PROMPT, SECRET_CONV, fx.projectDir, fx.root, "/Users/secret/mount", "brief"]) {
       assert.ok(!serialized.includes(secret), `leaked: ${secret}`);
     }
-    assert.equal(dto.taskId, "20261229-112028");
+    assert.equal(dto.taskId, "20000102-020000");
     assert.equal(dto.statusRaw, "done");
     assert.equal(dto.displayState, "finished");
     assert.equal(dto.reportedOutcome, "ok");
@@ -119,7 +124,7 @@ test("DTO is a strict whitelist: no prompt / brief / conv_id / absolute paths", 
     assert.equal(dto.requestedModel, "Helium");
     assert.equal(dto.modelObservedRaw, "Helium, Choose model");
     assert.equal(dto.modelObservedNormalized, "Helium");
-    assert.equal(dto.modelObservedAt, "2026-12-29T11:21:10");
+    assert.equal(dto.modelObservedAt, "2000-01-02T02:01:00");
     assert.equal(dto.projectBasename, "proj");
     assert.equal(dto.resultPreview, "状态: ok\n完成\nDONE");
     assert.equal(dto.pidAlive, null);
@@ -135,42 +140,42 @@ test("DTO is a strict whitelist: no prompt / brief / conv_id / absolute paths", 
 test("display-state mapping follows the evidence table", async () => {
   const fx = await makeStateDir({
     tasks: [
-      { id: "20261229-000001", status: "queued", app_state: "queued", result: null },
-      { id: "20261229-000002", status: "running", app_state: "working", result: null },
-      { id: "20261229-000003", status: "running", app_state: "working", result: "部分内容\n" },
-      { id: "20261229-000004", status: "running", app_state: "needs_attention", result: null },
-      { id: "20261229-000005", status: "running", app_state: "stopped_retrying", result: null },
-      { id: "20261229-000006", status: "done", app_state: "done", result: "状态: partial\n[自动自检降级] x\nDONE\n" },
-      { id: "20261229-000007", status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null },
-      { id: "20261229-000008", status: "exited", app_state: "lost", result: null },
-      { id: "20261229-000009", status: "weird", app_state: "odd", result: null }
+      { id: "20000102-000001", status: "queued", app_state: "queued", result: null },
+      { id: "20000102-000002", status: "running", app_state: "working", result: null },
+      { id: "20000102-000003", status: "running", app_state: "working", result: "部分内容\n" },
+      { id: "20000102-000004", status: "running", app_state: "needs_attention", result: null },
+      { id: "20000102-000005", status: "running", app_state: "stopped_retrying", result: null },
+      { id: "20000102-000006", status: "done", app_state: "done", result: "状态: partial\n[自动自检降级] x\nDONE\n" },
+      { id: "20000102-000007", status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null },
+      { id: "20000102-000008", status: "exited", app_state: "lost", result: null },
+      { id: "20000102-000009", status: "weird", app_state: "odd", result: null }
     ]
   });
   try {
     const alive = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => true });
     const res = await alive.readRecentTasks({ limit: 20 });
     const byId = Object.fromEntries(res.tasks.map((t) => [t.taskId, t]));
-    assert.equal(byId["20261229-000001"].displayState, "queued");
-    assert.equal(byId["20261229-000002"].displayState, "running_no_result");
-    assert.equal(byId["20261229-000003"].displayState, "running_writing");
-    assert.equal(byId["20261229-000004"].displayState, "running_no_result");
-    assert.equal(byId["20261229-000004"].attention, true);
-    assert.equal(byId["20261229-000005"].retrying, true);
-    assert.equal(byId["20261229-000006"].displayState, "finished_partial");
-    assert.equal(byId["20261229-000006"].reportedOutcome, "partial");
-    assert.equal(byId["20261229-000006"].qualityDowngraded, true);
-    assert.equal(byId["20261229-000007"].displayState, "failed");
-    assert.ok(!byId["20261229-000007"].errorSummary.includes("/Users/demo"));
-    assert.equal(byId["20261229-000008"].displayState, "exited");
-    assert.equal(byId["20261229-000008"].statusKnown, true);
-    assert.equal(byId["20261229-000009"].displayState, "unknown");
-    assert.equal(byId["20261229-000009"].statusKnown, false);
-    assert.equal(byId["20261229-000009"].statusRaw, "weird");
-    assert.equal(byId["20261229-000009"].appStateKnown, false);
+    assert.equal(byId["20000102-000001"].displayState, "queued");
+    assert.equal(byId["20000102-000002"].displayState, "running_no_result");
+    assert.equal(byId["20000102-000003"].displayState, "running_writing");
+    assert.equal(byId["20000102-000004"].displayState, "running_no_result");
+    assert.equal(byId["20000102-000004"].attention, true);
+    assert.equal(byId["20000102-000005"].retrying, true);
+    assert.equal(byId["20000102-000006"].displayState, "finished_partial");
+    assert.equal(byId["20000102-000006"].reportedOutcome, "partial");
+    assert.equal(byId["20000102-000006"].qualityDowngraded, true);
+    assert.equal(byId["20000102-000007"].displayState, "failed");
+    assert.ok(!byId["20000102-000007"].errorSummary.includes("/Users/demo"));
+    assert.equal(byId["20000102-000008"].displayState, "exited");
+    assert.equal(byId["20000102-000008"].statusKnown, true);
+    assert.equal(byId["20000102-000009"].displayState, "unknown");
+    assert.equal(byId["20000102-000009"].statusKnown, false);
+    assert.equal(byId["20000102-000009"].statusRaw, "weird");
+    assert.equal(byId["20000102-000009"].appStateKnown, false);
 
     const dead = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => false });
     const res2 = await dead.readRecentTasks({ limit: 20 });
-    assert.equal(res2.tasks.find((t) => t.taskId === "20261229-000002").displayState, "exited_unconfirmed");
+    assert.equal(res2.tasks.find((t) => t.taskId === "20000102-000002").displayState, "exited_unconfirmed");
   } finally {
     await fx.cleanup();
   }
@@ -178,7 +183,7 @@ test("display-state mapping follows the evidence table", async () => {
 
 test("polling re-reads only when file metadata changes", async () => {
   const fx = await makeStateDir({
-    tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }],
+    tasks: [{ id: "20000102-020000", result: "状态: ok\nDONE\n" }],
     pool: SAMPLE_POOL
   });
   try {
@@ -196,9 +201,9 @@ test("polling re-reads only when file metadata changes", async () => {
     assert.ok(reader.stats.cacheHits > first.cacheHits);
 
     // Touch the result file with new content → exactly one re-read.
-    await fs.appendFile(fx.paths["20261229-112028"].resultPath, "\nmore\n");
+    await fs.appendFile(fx.paths["20000102-020000"].resultPath, "\nmore\n");
     await new Promise((r) => setTimeout(r, 15));
-    await fs.writeFile(fx.paths["20261229-112028"].resultPath, "状态: ok\nDONE\n");
+    await fs.writeFile(fx.paths["20000102-020000"].resultPath, "状态: ok\nDONE\n");
     await reader.readRecentTasks();
     assert.equal(reader.stats.resultReads, first.resultReads + 1);
   } finally {
@@ -208,7 +213,7 @@ test("polling re-reads only when file metadata changes", async () => {
 
 test("large results are read as a bounded tail, never whole", async () => {
   const big = largeResult({ lines: 3000, line: "y".repeat(100) });
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: big }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000", result: big }] });
   try {
     const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
     const res = await reader.readRecentTasks({ withPreview: true });
@@ -227,20 +232,20 @@ test("large results are read as a bounded tail, never whole", async () => {
 test("result paths outside the task dir, or symlink escapes, are refused", async () => {
   const fx = await makeStateDir({
     tasks: [
-      { id: "20261229-000001", result_path: "/etc/hosts" },
-      { id: "20261229-000002", symlinkResultTo: "/etc/hosts" },
-      { id: "20261229-000003", result_path: null }
+      { id: "20000102-000001", result_path: "/etc/hosts" },
+      { id: "20000102-000002", symlinkResultTo: "/etc/hosts" },
+      { id: "20000102-000003", result_path: null }
     ]
   });
   try {
     const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
     const res = await reader.readRecentTasks({ limit: 10 });
     const byId = Object.fromEntries(res.tasks.map((t) => [t.taskId, t]));
-    assert.equal(byId["20261229-000001"].resultAvailable, false);
-    assert.equal(byId["20261229-000001"].resultUnavailableReason, "path_not_verified");
-    assert.equal(byId["20261229-000002"].resultAvailable, false);
-    assert.equal(byId["20261229-000002"].resultUnavailableReason, "path_not_verified");
-    assert.equal(byId["20261229-000003"].resultAvailable, false);
+    assert.equal(byId["20000102-000001"].resultAvailable, false);
+    assert.equal(byId["20000102-000001"].resultUnavailableReason, "path_not_verified");
+    assert.equal(byId["20000102-000002"].resultAvailable, false);
+    assert.equal(byId["20000102-000002"].resultUnavailableReason, "path_not_verified");
+    assert.equal(byId["20000102-000003"].resultAvailable, false);
     for (const t of res.tasks) {
       assert.equal(t.resultPreview, null);
       assert.ok(!JSON.stringify(t).includes("localhost"), "must not read /etc/hosts");
@@ -251,25 +256,25 @@ test("result paths outside the task dir, or symlink escapes, are refused", async
 });
 
 test("inspect validates ids, matches task_id, and reports stale snapshots", async () => {
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000", result: "状态: ok\nDONE\n" }] });
   try {
     const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
     assert.deepEqual(await reader.inspectTask("../../etc/passwd"), { found: false, reason: "invalid_task_id" });
-    assert.deepEqual(await reader.inspectTask("20261229-999999"), { found: false, reason: "task_not_found" });
-    const ok = await reader.inspectTask("20261229-112028");
+    assert.deepEqual(await reader.inspectTask("20000102-999999"), { found: false, reason: "task_not_found" });
+    const ok = await reader.inspectTask("20000102-020000");
     assert.equal(ok.found, true);
     assert.equal(ok.task.sourceFreshness, "current");
 
     // Remove the file: the previous snapshot is served as stale, not as "idle".
-    await fs.unlink(fx.paths["20261229-112028"].file);
-    const stale = await reader.inspectTask("20261229-112028");
+    await fs.unlink(fx.paths["20000102-020000"].file);
+    const stale = await reader.inspectTask("20000102-020000");
     assert.equal(stale.found, false, "listing no longer sees the file");
 
     const list = await reader.readRecentTasks();
     assert.equal(list.tasks.length, 0);
 
     // Corrupt a task file → read-error, no crash.
-    await fs.writeFile(path.join(fx.tasksDir, "20261229-113000-1.json"), "{bad");
+    await fs.writeFile(path.join(fx.tasksDir, "20000102-113000-1.json"), "{bad");
     const reader2 = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
     const res2 = await reader2.readRecentTasks();
     assert.equal(res2.tasks.length, 0);
@@ -289,7 +294,7 @@ test("a missing state dir is reported as unknown, not as an error or idle", asyn
 });
 
 test("workspaceIdleSlots counts only idle slots of the task's own workspace; taskUpdatedAt is exposed", async () => {
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000", result: "状态: ok\nDONE\n" }] });
   try {
     const pool = {
       conversations: {
@@ -304,7 +309,7 @@ test("workspaceIdleSlots counts only idle slots of the task's own workspace; tas
     const res = await reader.readRecentTasks();
     assert.equal(res.tasks[0].workspaceIdleSlots, 1, "only the idle, non-busy slot of this workspace counts");
     assert.ok(typeof res.tasks[0].taskUpdatedAt === "number");
-    const insp = await reader.inspectTask("20261229-112028");
+    const insp = await reader.inspectTask("20000102-020000");
     assert.equal(insp.task.workspaceIdleSlots, 1);
   } finally {
     await fx.cleanup();
@@ -313,7 +318,7 @@ test("workspaceIdleSlots counts only idle slots of the task's own workspace; tas
 
 test("readRecentTasks reuses a single reusable-pool snapshot for multiple DTOs", async () => {
   const fx = await makeStateDir({
-    tasks: Array.from({ length: 8 }, (_, i) => ({ id: `20261229-${String(i + 1).padStart(6, "0")}`, result: "状态: ok\nDONE\n" }))
+    tasks: Array.from({ length: 8 }, (_, i) => ({ id: `20000102-${String(i + 1).padStart(6, "0")}`, result: "状态: ok\nDONE\n" }))
   });
   try {
     await fs.writeFile(path.join(fx.stateDir, "conv_pool.json"), JSON.stringify({
@@ -332,13 +337,13 @@ test("readRecentTasks reuses a single reusable-pool snapshot for multiple DTOs",
 test("readRecentTasks scopes to the given workspaces; unscoped stays global", async () => {
   const fx = await makeStateDir({
     tasks: [
-      { id: "20261229-000001", result: "状态: ok\nDONE\n" },
-      { id: "20261229-000002", result: "状态: ok\nDONE\n" }
+      { id: "20000102-000001", result: "状态: ok\nDONE\n" },
+      { id: "20000102-000002", result: "状态: ok\nDONE\n" }
     ]
   });
   const other = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-other-"));
   try {
-    const p2 = fx.paths["20261229-000002"].file;
+    const p2 = fx.paths["20000102-000002"].file;
     const raw2 = JSON.parse(await fs.readFile(p2, "utf8"));
     raw2.dir = other;
     raw2.result_path = path.join(other, "result.md");
@@ -347,10 +352,10 @@ test("readRecentTasks scopes to the given workspaces; unscoped stays global", as
 
     const scoped = await reader.readRecentTasks({ workspaces: [fx.projectDir] });
     assert.equal(scoped.workspaceScoped, true);
-    assert.deepEqual(scoped.tasks.map((t) => t.taskId), ["20261229-000001"]);
+    assert.deepEqual(scoped.tasks.map((t) => t.taskId), ["20000102-000001"]);
 
     const otherScoped = await reader.readRecentTasks({ workspaces: [other] });
-    assert.deepEqual(otherScoped.tasks.map((t) => t.taskId), ["20261229-000002"]);
+    assert.deepEqual(otherScoped.tasks.map((t) => t.taskId), ["20000102-000002"]);
 
     const none = await reader.readRecentTasks({ workspaces: ["/tmp/definitely-not-a-workspace-xyz"] });
     assert.equal(none.workspaceScoped, true);
@@ -368,22 +373,22 @@ test("readRecentTasks scopes to the given workspaces; unscoped stays global", as
 test("readRecentTasks finds matching workspace tasks beyond the global newest-50 cap", async () => {
   const fx = await makeStateDir({
     tasks: [
-      { id: "20261228-000001", result: "状态: ok\nDONE\n" },
+      { id: "20000101-000001", result: "状态: ok\nDONE\n" },
       ...Array.from({ length: 60 }, (_, i) => ({
-        id: `20261229-${String(i + 1).padStart(6, "0")}`,
+        id: `20000102-${String(i + 1).padStart(6, "0")}`,
         result: "状态: ok\nDONE\n",
         dir: "/unrelated-placeholder"
       }))
     ]
   });
   try {
-    const targetPath = fx.paths["20261228-000001"].file;
+    const targetPath = fx.paths["20000101-000001"].file;
     const target = JSON.parse(await fs.readFile(targetPath, "utf8"));
     target.dir = fx.projectDir;
-    target.result_path = fx.paths["20261228-000001"].resultPath;
+    target.result_path = fx.paths["20000101-000001"].resultPath;
     await fs.writeFile(targetPath, JSON.stringify(target));
 
-    for (const id of Object.keys(fx.paths).filter((key) => key !== "20261228-000001")) {
+    for (const id of Object.keys(fx.paths).filter((key) => key !== "20000101-000001")) {
       const taskPath = fx.paths[id].file;
       const raw = JSON.parse(await fs.readFile(taskPath, "utf8"));
       raw.dir = path.join(fx.root, "outside-project", id);
@@ -395,7 +400,7 @@ test("readRecentTasks finds matching workspace tasks beyond the global newest-50
 
     const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
     const result = await reader.readRecentTasks({ limit: 10, workspaces: [fx.projectDir] });
-    assert.deepEqual(result.tasks.map((task) => task.taskId), ["20261228-000001"]);
+    assert.deepEqual(result.tasks.map((task) => task.taskId), ["20000101-000001"]);
   } finally {
     await fx.cleanup();
   }
@@ -423,7 +428,7 @@ test("workspace matching treats a workspace parent/child as the same project", a
 });
 
 test("workspace scoping follows symlinked workspace paths", async () => {
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000", result: "状态: ok\nDONE\n" }] });
   const linkDir = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-link-"));
   try {
     const link = path.join(linkDir, "proj-link");
@@ -432,7 +437,7 @@ test("workspace scoping follows symlinked workspace paths", async () => {
     const res = await reader.readRecentTasks({ workspaces: [link] });
     assert.equal(res.workspaceScoped, true);
     assert.equal(res.tasks.length, 1);
-    assert.equal(res.tasks[0].taskId, "20261229-112028");
+    assert.equal(res.tasks[0].taskId, "20000102-020000");
   } finally {
     await fs.rm(linkDir, { recursive: true, force: true });
     await fx.cleanup();
@@ -440,7 +445,7 @@ test("workspace scoping follows symlinked workspace paths", async () => {
 });
 
 test("reserved or unfinished slots are not counted as reusable; poolReserved is exposed", async () => {
-  const fx = await makeStateDir({ tasks: [{ id: "20261229-112028", result: "状态: ok\nDONE\n" }] });
+  const fx = await makeStateDir({ tasks: [{ id: "20000102-020000", result: "状态: ok\nDONE\n" }] });
   try {
     const nowSec = Date.now() / 1000;
     const pool = {

@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isDirectEntry } from "../lib/platform.mjs";
 import { parseArgs } from "node:util";
 import { isSafeTaskId } from "../lib/paths.mjs";
 import {
@@ -94,6 +93,6 @@ export async function runWaitTaskCli(argv = process.argv.slice(2), {
   return exitCode;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(import.meta.url)) {
   process.exitCode = await runWaitTaskCli();
 }

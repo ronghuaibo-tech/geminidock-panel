@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { fileURLToPath } from "node:url";
+import { isDirectEntry } from "../lib/platform.mjs";
 import { classifyCall, checkCall } from "../lib/coordinator.mjs";
 import { CONFIRM_RISK_TEXT } from "../lib/delegation-policy.mjs";
 import { trackTool } from "../lib/task-usage.mjs";
@@ -42,6 +42,6 @@ async function main() {
   }
   return runPreToolUse(raw);
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isDirectEntry(import.meta.url)) {
   main().catch(() => unavailable).then(out => process.stdout.write(JSON.stringify(out) + "\n"));
 }

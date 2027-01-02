@@ -57,7 +57,7 @@ test("one startup injection, one per changed request or policy, never per tool s
 
 test("only the observed sole background wait launch suppresses a redundant model tick",async t=>{
   const {transcriptPath,id,pre}=await setup(t);
-  const command=buildWaitCommand("20270102-121208");
+  const command=buildWaitCommand("20000104-030000");
   const steps=[{type:"USER_INPUT",step_index:0},{type:"PLANNER_RESPONSE",step_index:1,tool_calls:[{name:"run_command",args:{CommandLine:JSON.stringify(command)}}]},
     {type:"GENERIC",source:"MODEL",status:"RUNNING",step_index:2,content:`Created At: now\nTool is running as a background task with task id: ${id}/task-2\nTask Description: ${command}\n`}];
   const publish=()=>fs.writeFile(transcriptPath,steps.map(s=>JSON.stringify(s)).join("\n")+"\n");

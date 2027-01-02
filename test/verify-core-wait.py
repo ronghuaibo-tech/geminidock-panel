@@ -118,14 +118,14 @@ class CoreWait(unittest.TestCase):
             launch = Mock(return_value=process)
             def registered(pid, brief):
                 self.assertEqual(pid, 123)
-                return {'task_id': '20270101-120000', 'status': 'queued'}
+                return {'task_id': '20000103-120000', 'status': 'queued'}
             self.mcp.update(subprocess=Mock(DEVNULL=-3, Popen=launch), threading=Mock(),
                             time=Mock(time=lambda: self.clock, monotonic=lambda: self.clock, sleep=self.advance),
                             _registered_task=registered)
             start = self.clock
             payload = json.loads(self.request(name, timeout=3, timeout_min=15, wait_seconds=145)['result']['content'][0]['text'])
             self.assertEqual(payload['status'], 'running')
-            self.assertEqual(payload['task_id'], '20270101-120000')
+            self.assertEqual(payload['task_id'], '20000103-120000')
             self.assertEqual(self.clock, start)
             argv = launch.call_args.args[0]
             self.assertEqual(float(argv[argv.index('--timeout') + 1]), 0)
@@ -149,10 +149,10 @@ class CoreWait(unittest.TestCase):
         alias.symlink_to(state, target_is_directory=True)
         path = alias / 'new.md'
         path.write_text('test')
-        for tid, brief in [('20270101-120000',path.resolve()),('20270101-120001',state / 'old.md')]:
+        for tid, brief in [('20000103-120000',path.resolve()),('20000103-120001',state / 'old.md')]:
             (state / 'tasks' / (tid + '-777.json')).write_text(json.dumps(dict(pid=777,task_id=tid,brief_src=str(brief),status='running')))
         find = self.mcp['_registered_task']
-        self.assertEqual(find(777, path)['task_id'], '20270101-120000')
+        self.assertEqual(find(777, path)['task_id'], '20000103-120000')
         self.assertEqual(find(777, alias / 'other.md'), {})
         proc = Mock(pid=777, wait=lambda:1)
         self.mcp['_reap_detached_proc'](proc, state/'ignored.log', path)

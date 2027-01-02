@@ -14,6 +14,7 @@ export async function makeStateDir({ tasks = [], pool = null, projectName = "pro
   await fs.mkdir(tasksDir, { recursive: true });
   await fs.mkdir(projectDir, { recursive: true });
 
+  // All examples use synthetic January 2000 timestamps, not exported client records.
   const paths = {};
   for (const t of tasks) {
     const { id, pid = 1234, result, resultContent, symlinkResultTo, mtime, ...raw } = t;
@@ -35,17 +36,17 @@ export async function makeStateDir({ tasks = [], pool = null, projectName = "pro
       requested_model_tier: "Helium",
       model_readable: true,
       model_tier: "Helium, Choose model",
-      app_checked_at: "2026-12-29T11:21:10",
+      app_checked_at: "2000-01-02T02:01:00",
       dir: projectDir,
       mount_dir: "/Users/secret/mount",
       brief_copy: path.join(taskDir, "brief.md"),
       result_path: resultPath,
       prompt: SECRET_PROMPT,
       conv_id: SECRET_CONV,
-      queued_at: 1798514428.03,
-      dispatched_at: 1798514435.72,
-      deadline_ts: 1798515035.72,
-      started_ts: 1798514435.72,
+      queued_at: 946778400,
+      dispatched_at: 946778410,
+      deadline_ts: 946779010,
+      started_ts: 946778410,
       elapsed_sec: 34.98,
       redispatch_count: 0,
       quality_followups: 0,
@@ -76,7 +77,7 @@ export async function makeStateDir({ tasks = [], pool = null, projectName = "pro
 export const SAMPLE_POOL = {
   conversations: {
     "sidebar.conversation.c_aaa": { mount_dir: "/x", status: "idle", busy_pid: 0, task_id: "", turns: 1 },
-    "sidebar.conversation.c_bbb": { mount_dir: "/x", status: "busy", busy_pid: 4242, task_id: "20261229-112028" },
+    "sidebar.conversation.c_bbb": { mount_dir: "/x", status: "busy", busy_pid: 4242, task_id: "20000102-020000" },
     "sidebar.conversation.c_ccc": { mount_dir: "/x", status: "idle", busy_pid: 0 }
   }
 };

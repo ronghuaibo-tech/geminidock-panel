@@ -1,10 +1,12 @@
 # Gemini 客户端控制台（geminidock-panel）
 
+**Windows 预览版 0.5.3-win.5：** [安装、UIA 校准、阻塞条件与实机验收](docs/Windows.md)。Windows 11 24H2+ 本地 Tasks、登录并授权的 Gemini 客户端、Node 22+、Windows PowerShell 5.1。未取得 Windows 客户端真实控件映射，不是开箱即用或已验证等效的正式版。Windows 使用随包 Node CLI/MCP，**不要应用下文 macOS 核心补丁**。以下历史验证和发布记录均针对 macOS 基线。
+
 首页顶部保留 **客户端模型**（Neon / Helium），无需展开设置，关闭自动委派也可选择。保存后用于下一次派发，不切换正在运行的任务或反重力主会话模型。
 
-Antigravity App 插件。反重力负责委派与最终验收，Gemini.app 通过 GeminiDock 任务模式执行、测试、复核和返工。面板展示本机任务，不派发、不取消、不重派。需 macOS、Node.js ≥20、已登录的 Gemini.app、已关联的项目目录、辅助功能权限和配套 GeminiDock CLI / MCP。打包和离线核心验证需要 Python 3。
+Antigravity App 插件。反重力负责委派与最终验收，Gemini.app 通过 GeminiDock 任务模式执行、测试、复核和返工。面板展示本机任务，不派发、不取消、不重派。原版需 macOS、Node.js ≥20、已登录的 Gemini.app、已关联的项目目录、辅助功能权限和配套 GeminiDock CLI / MCP。打包和离线核心验证需要 Python 3。
 
-## v0.5.2 更新说明
+## v0.5.2 更新说明（macOS 基线）
 
 - **修复升级后门禁失效**：0.5.1 会把旧版风险确认误判为自动委派已关闭，解除工具门禁，导致反重力直接实作。0.5.2 保留用户原开关、客户端模型选择及旧确认记录，不再把旧确认静默改成已确认。
 - **确认前保持只读**：自动委派已开启但当前风险说明尚未确认时，只允许读取、提问、等待和收取已派发任务结果；禁止写入、任意命令、新派发及原生子代理。需要本地实作时，由用户显式关闭自动委派。

@@ -35,6 +35,8 @@ function collectModules(relativeDir) {
 }
 
 const entries = [
+  "windows/SelfCheck.cmd", "windows/self-check.mjs", "windows/self-check.ps1",
+  "windows/cli.mjs", "windows/core.mjs", "windows/mcp.mjs", "windows/desktop.ps1", "docs/Windows.md",
   "plugin.json", "hooks.json", "package.json", "README.md", "LICENSE", "SECURITY-AUDIT.md",
   "assets/logo.svg",
   "sidecars/panel/sidecar.json", "sidecars/panel/server.mjs", "sidecars/panel/index.html",
@@ -84,7 +86,7 @@ with zipfile.ZipFile(sys.argv[2], "x", compression=zipfile.ZIP_DEFLATED, compres
         archive.write(source, entry)
 `;
 try {
-  execFileSync("python3", ["-I", "-c", zipWriter, root, tempPath], {
+  execFileSync(process.platform === "win32" ? "python" : "python3", ["-I", "-X", "utf8", "-c", zipWriter, root, tempPath], {
     cwd: root,
     input: JSON.stringify(entries),
     stdio: ["pipe", "inherit", "inherit"]

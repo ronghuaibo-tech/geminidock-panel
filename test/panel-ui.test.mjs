@@ -92,7 +92,7 @@ class Clock {
   }
 }
 
-async function mount({ fetch: fetchImpl, workspace, hostPresent = true, hidden = false, initialState = snapshot() } = {}) {
+async function mount({ fetch: fetchImpl, workspace, hostPresent = true, hidden = false, initialState = snapshot(), platform = "MacIntel" } = {}) {
   const clock = new Clock();
   const nodes = new Map();
   for (const match of html.matchAll(/<([\w-]+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
@@ -131,7 +131,7 @@ async function mount({ fetch: fetchImpl, workspace, hostPresent = true, hidden =
   };
   if (hostPresent) window.sidecar = sidecar;
   const context = vm.createContext({
-    window, document, Node: MockNode, Element: MockNode, URL, AbortController,
+    window, document, navigator: { platform }, Node: MockNode, Element: MockNode, URL, AbortController,
     setTimeout: (callback, ms) => clock.set(callback, ms), clearTimeout: clock.clear,
     setInterval: (callback, ms) => clock.set(callback, ms, true), clearInterval: clock.clear,
     requestAnimationFrame: (callback) => callback(),
@@ -218,6 +218,27 @@ test("hidden pages pause polling and immediately resume despite an ignored-abort
   old.resolve(response(snapshot({ currentTask: task("hidden-stale") })));
   await flush();
   assert.doesNotMatch(ui.node("current-task").textContent, /hidden-stale/);
+});
+
+test("Windows panel sends native drive and UNC paths without decoding separators twice", async () => {
+  const ui = await mount({ platform: "Win32", workspace: () => [
+    "file:///C:/Users/%E5%B0%8F%E6%98%8E/My%20Project",
+    "file:///c:/users/小明/my%20project/",
+    "file:///D%3A/%E9%A1%B9%E7%9B%AE/%2520",
+    "file://server/share/%E4%B8%AD%E6%96%87%20A",
+    "file:///C:/bad%5Cname", "file:///C:/bad%2Fname", "file:///C:/bad%ZZ",
+    "file:///C:/bad%00name", "file:///C:/project?query", "https://example.invalid/project"
+  ] });
+  assert.deepEqual(requests(ui)[0].body.workspaces, [
+    "C:\\Users\\小明\\My Project", "D:\\项目\\%20", "\\\\server\\share\\中文 A"
+  ]);
+});
+
+test("macOS panel keeps local paths and rejects remote file authorities", async () => {
+  const ui = await mount({ platform: "MacIntel", workspace: () => [
+    "file:///C:/Project", "file:///Users/a%5Cb", "file:///Users/test/中文%20项目", "file://server/share/project"
+  ] });
+  assert.deepEqual(requests(ui)[0].body.workspaces, ["/C:/Project", "/Users/a\\b", "/Users/test/中文 项目"]);
 });
 
 test("workspace changes cancel pending URI lookup before it can issue stale state requests", async () => {
@@ -591,7 +612,7 @@ test("the narrow layout keeps version, task-first groups, delegation delivery, a
 
 test("usage shows observed changes and preserves a selected request across refresh; balance is manual only", async()=>{
   const sample=(remaining)=>({at:1234,values:{"gemini-weekly":{remaining,reset:9999}}});
-  const t={startedAt:1000,finishedAt:2000,models:["neon-low"],taskIds:["20270101-123456"],generations:5,dispatches:1,statusQueries:1,
+  const t={startedAt:1000,finishedAt:2000,models:["neon-low"],taskIds:["20000103-123456"],generations:5,dispatches:1,statusQueries:1,
     blockedCount:0,before:sample(.94),after:sample(.93),quotaUsedPoints:{"gemini-weekly":1},tokens:{input_tokens:2345}};
   const usage={scope:"conversation",requests:[{...t,startedAt:3000,finishedAt:null,after:null,quotaUsedPoints:null,waiting:true},t]};
   const ui=await mount({initialState:snapshot({usage}),fetch:call=>call.path==="/api/quota"?Promise.resolve(response({balance:sample(.87)})):undefined});
@@ -600,7 +621,7 @@ test("usage shows observed changes and preserves a selected request across refre
   const select=ui.node("usage-range");select.value="1000"; select.dispatch("change");
   assert.match(ui.node("usage-body").textContent,/94.00%93.00%1/);
   assert.match(ui.node("usage-detail").textContent,/2,345/);
-  assert.match(ui.node("usage-detail").textContent,/20270101-123456/);
+  assert.match(ui.node("usage-detail").textContent,/20000103-123456/);
   await ui.clock.tick(9000);
   assert.equal(select.value,"1000"); assert.equal(requests(ui,"/api/quota").length,0);
   await ui.click("btn-quota");assert.equal(requests(ui,"/api/quota").length,1);
@@ -711,4 +732,16 @@ test("unavailable request or current balance is never reported as zero", async()
   assert.match(ui.node("usage-body").textContent,/暂无请求记录/);
   await ui.click("btn-quota");assert.match(ui.node("quota-live").textContent,/未取得/);
   assert.doesNotMatch(ui.node("quota-live").textContent,/0%/);
+});
+
+
+test("completion time remains visible alongside file update time and the client self-report", async () => {
+  for (const reportedOutcome of ["pass", "fail"]) {
+    const currentTask = task("fixture-report", { resultAvailable: true, doneMarkerObserved: true, reportedOutcome,
+      finishedAt: "2000-01-02T03:04:05.000Z", taskUpdatedAt: 946771200000 });
+    const ui = await mount({ initialState: snapshot({ currentTask }) });
+    assert.match(ui.node("current-meta").textContent, /结束于 2000-01-02 03:04:05.000Z · 记录更新/);
+    assert.ok(ui.node("current-task").textContent.includes(`自报状态 ${reportedOutcome.toUpperCase()}`));
+    assert.match(ui.node("current-task").textContent, /非外部测试/);
+  }
 });

@@ -7,12 +7,24 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # The sidecar_sdk integration tests need Antigravity's bundled sidecar_sdk
-      # (macOS host only) and skip themselves when it is not installed.
-      - run: npm test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Hosted runners have no signed-in Gemini desktop or Antigravity SDK.
+      - if: runner.os != 'Windows'
+        run: npm test
+      - if: runner.os == 'Windows'
+        run: npm run test:windows
+      - if: runner.os == 'Windows'
+        run: node --test test/coordinator.test.mjs test/delegation-policy.test.mjs test/turn-state.test.mjs test/usage.test.mjs test/process-lock.test.mjs
+      - run: npm run pack

@@ -11,7 +11,7 @@ import { saveSettingsPatch } from "../lib/settings.mjs";
 import { waitForTask } from "../lib/task-waiter.mjs";
 import { waitTaskExitCode } from "../scripts/wait-task.mjs";
 
-const id = "20270102-121208";
+const id = "20000104-030000";
 const app = { hostSurface: "app", conversationId: "parent", rootConversationId: "parent" };
 async function setup(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-control-"));
@@ -67,7 +67,7 @@ test("an expired or missing confirmation keeps the gate shut and only lets earli
   const file = path.join(dataDir, "settings.json");
   const current = JSON.parse(await fs.readFile(file, "utf8"));
   await state({status:"done"});
-  for (const consent of [{riskAcknowledgementVersion:1, riskAcknowledgedAt:"2026-12-29T11:07:04.986Z"}, {riskAcknowledgedAt:null}]) {
+  for (const consent of [{riskAcknowledgementVersion:1, riskAcknowledgedAt:"2000-01-02T01:00:00.000Z"}, {riskAcknowledgedAt:null}]) {
     await fs.writeFile(file, JSON.stringify({...current, ...consent}));
     for (const name of ["write_file","edit_file","run_command","generate_image","invoke_subagent","future_writer"]) {
       const r = await call(name, {CommandLine:"python3 build.py"});

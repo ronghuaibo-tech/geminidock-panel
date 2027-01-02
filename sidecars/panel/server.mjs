@@ -18,11 +18,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDirectEntry } from "../../lib/platform.mjs";
 import { prepareWorkspaceSlotSync, readAccountState, syncAccount } from "../../lib/account.mjs";
 import { readActiveAccountAlias } from "../../lib/account-config.mjs";
 import { preparePoolSlot, runDiagnostics, mcpConfigPath } from "../../lib/diagnostics.mjs";
 import { describeHookScope, readObservations, HOOK_SCOPE } from "../../lib/hook-scope.mjs";
-import { nonEmptyString, readJsonFileSafe, resolveGeminiDockStateDir, resolvePluginDataDir, sameMeta, statMeta } from "../../lib/paths.mjs";
+import { isSafeTaskId, nonEmptyString, readJsonFileSafe, resolveGeminiDockStateDir, resolvePluginDataDir, sameMeta, statMeta } from "../../lib/paths.mjs";
 import {
   CURRENT_RISK_ACK_VERSION,
   RISK_NOTICE_TEXT,
@@ -32,7 +33,7 @@ import {
   summarizeSettings
 } from "../../lib/settings.mjs";
 import { RESULT_MAX_BYTES, RESULT_MAX_LINES, createSnapshotReader } from "../../lib/state-reader.mjs";
-import { normalizeWorkspacePaths } from "../../lib/workspaces.mjs";
+import { isWorkspaceAbsolute, normalizeWorkspacePaths } from "../../lib/workspaces.mjs";
 import { withProcessLock } from "../../lib/process-lock.mjs";
 import { createUsageReader, publicBalance, validConversation } from "../../lib/panel-usage.mjs";
 import { readQuota } from "../../lib/task-usage.mjs";
@@ -356,7 +357,7 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
 
     "/api/tasks/inspect": wrap(Response, async (data) => {
       const taskId = data.taskId;
-      if (typeof taskId !== "string" || !/^\d{8}-\d{6}$/.test(taskId)) {
+      if (!isSafeTaskId(taskId)) {
         return json(Response, 400, { error: "invalid_task_id" });
       }
       const res = await reader.inspectTask(taskId);
@@ -387,7 +388,7 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
 
     "/api/prepare-pool": wrap(Response, async (data) => {
       const dir = data.dir;
-      if (typeof dir !== "string" || !dir.trim() || !path.isAbsolute(dir) || dir.includes("\0") || dir.length > 1024) {
+      if (typeof dir !== "string" || !isWorkspaceAbsolute(dir.trim()) || dir.length > 1024) {
         return json(Response, 400, { error: "invalid_dir" });
       }
       if (data.confirm !== true) {
@@ -397,7 +398,7 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
         return json(Response, 400, { error: "invalid_count" });
       }
       const count = data.count ?? 1;
-      const locked = await withProcessLock(dataDir, "account-sync", () => preparePoolSlot({ dir: dir.trim(), count, home }));
+      const locked = await withProcessLock(dataDir, "account-sync", () => preparePoolSlot({ dir: normalizeWorkspacePaths([dir])[0], count, home }));
       const res = locked.acquired ? locked.value : { ok: false, error: "sync_busy", retry: true };
       return {
         schemaVersion: 1,
@@ -516,17 +517,7 @@ export async function startServer({
 /* ------------------------------------------------------------------ */
 
 function isDirectRun() {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  const norm = (p) => {
-    const r = path.resolve(p);
-    try {
-      return fs.realpathSync(r);
-    } catch {
-      return r;
-    }
-  };
-  return norm(entry) === norm(fileURLToPath(import.meta.url));
+  return isDirectEntry(import.meta.url);
 }
 
 export async function main(env = process.env) {
