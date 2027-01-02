@@ -1,12 +1,7 @@
 #!/usr/bin/env node
 /**
- * PreInvocation hook — per-turn reinforcement of the delegation hint.
- *
- * SessionStart only runs once at conversation start; by the time the user
- * sends a task the model may have drifted back to doing everything locally.
- * PreInvocation fires before every user turn, so a short reminder keeps the
- * "default delegate" behaviour in front of the model without needing the user
- * to name gemini-app / dispatch in the prompt.
+ * PreInvocation hook reminding the coordinator to delegate execution and a
+ * separate Gemini review before summarising, using the shared default policy.
  *
  * Same gates as SessionStart: subagent → skip, unverified scope → skip,
  * settings unreadable / hint off / risk not acknowledged → skip. Any error
@@ -16,6 +11,10 @@
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { syncAccount } from "../lib/account.mjs";
+import { buildPolicyHint } from "../lib/delegation-policy.mjs";
+import { decideHint, recentSteps } from "../lib/turn-state.mjs";
+import { conversationId } from "../lib/host-surface.mjs";
+import { trackRequest } from "../lib/task-usage.mjs";
 import {
   detectHostSurface,
   detectSessionKind,
@@ -30,12 +29,7 @@ import { isRiskAcknowledged, loadSettings } from "../lib/settings.mjs";
 import { normalizeWorkspacePaths } from "../lib/workspaces.mjs";
 
 export function buildPreInvocationReminder(requestedModel) {
-  return [
-    "[GeminiDock 委派提示]",
-    `本轮请求若涉及读取/浏览/整理项目文件、编写或修改文件、调研或排查（含「看一下/列一下/找一下」这类请求），默认直接调用 gemini-app MCP 的 dispatch 交给 Gemini（model 参数传入「${requestedModel}」），你负责 brief、验收与整合；`,
-    '必须实际调用工具 call_mcp_tool（ServerName="gemini-app"，ToolName="dispatch"），不要用 run_command/read_file 自己完成；MCP 不可用或调用失败时才本地完成并说明。',
-    "纯闲聊、不涉及项目文件的简单问答、需要即时多轮交互或宿主机能力，或用户明确说「不要委派 / 本地直接做」时，本地完成。"
-  ].join(" ");
+  return buildPolicyHint(requestedModel, { compact: true });
 }
 
 export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
@@ -69,7 +63,7 @@ export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
     if (!settings.settings.autoDelegateHint) return await skip("hint_disabled");
     if (!isRiskAcknowledged(settings.settings)) return await skip("risk_not_acknowledged");
 
-    await observe(dataDir, record("inject", "ok"));
+    // Account checks and the existing auto-prepare cooldown are independent of reminder deduplication.
     try {
       const workspaces = normalizeWorkspacePaths(payload.workspacePaths ?? payload.workspace_paths);
       if (workspaces.length > 0) {
@@ -86,9 +80,18 @@ export async function runPreInvocation(rawInput, env = process.env, deps = {}) {
     } catch {
       /* auto slot creation is best-effort and must never affect the hook */
     }
-    return {
-      injectSteps: [{ systemMessage: { systemMessage: buildPreInvocationReminder(settings.settings.requestedModel) } }]
-    };
+    const model = settings.settings.requestedModel;
+    const steps = await recentSteps(payload, conversationId(payload, env), dataDir);
+    const action = await decideHint(payload, env, dataDir, model, "PreInvocation", deps.policyVersion, steps);
+    if (steps.length) await trackRequest(payload, env, dataDir, { steps, sample: deps.sample, parked: action === "park" }).catch(() => {});
+    if (action === "park") {
+      await observe(dataDir, record("skip", "waiter_started"));
+      return { terminationBehavior: "terminate" };
+    }
+    if (action === "duplicate") return skip("already_notified");
+    await observe(dataDir, record("inject", "ok"));
+    const message = action === "full" ? buildPolicyHint(model) : buildPreInvocationReminder(model);
+    return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
   } catch {
     try {
       await observe(dataDir, record("skip", "hook_error"));

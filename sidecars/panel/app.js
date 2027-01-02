@@ -14,6 +14,8 @@
   "use strict";
 
   const POLL_MS = 1500;
+  const SHORT_REQUEST_TIMEOUT_MS = 8000;
+  const WAIT_TICK_MS = 1000;
   const $ = (id) => document.getElementById(id);
 
   const els = {
@@ -32,7 +34,13 @@
     riskConfirm: $("btn-risk-confirm"),
     riskCancel: $("btn-risk-cancel"),
     currentMeta: $("current-meta"),
+    taskProgress: $("task-progress"),
+    taskElapsed: $("task-elapsed"),
+    waitPolicy: $("wait-policy-line"),
+    delegation: $("delegation-line"),
+    hookInjection: $("hook-injection-line"),
     currentTask: $("current-task"),
+    currentError: $("current-error"),
     previewLabel: $("preview-label"),
     previewName: $("preview-name"),
     previewTruncated: $("preview-truncated"),
@@ -45,10 +53,16 @@
     hookLast: $("hook-last-line"),
     accountLine: $("account-line"),
     diag: $("btn-diag"),
+    stopDiag: $("btn-stop-diag"),
+    diagProgress: $("diag-progress"),
     diagList: $("diag-list"),
     prepare: $("btn-prepare"),
+    stopPrepare: $("btn-stop-prepare"),
+    prepareProgress: $("prepare-progress"),
     prepareResult: $("prepare-result"),
     account: $("btn-account"),
+    stopAccount: $("btn-stop-account"),
+    accountProgress: $("account-progress"),
     accountResult: $("account-result"),
     recentMeta: $("recent-meta"),
     recentList: $("recent-list"),
@@ -58,9 +72,21 @@
   let state = null;
   let pollTimer = null;
   let inFlight = false;
+  let pollAgain = false;
+  let inFlightController = null;
+  let workspaceGeneration = 0;
+  let actionWorkspaceGeneration = 0;
+  let actionRunGeneration = 0;
+  let activeActionController = null;
   let actionBusy = false;
+  let savingSettings = false;
+  let settingsRevision = 0;
+  let waitTimer = null;
+  let waitSeconds = 0;
   let revokeArmed = false;
   let toastTimer = null;
+  let pluginOff = false;
+  let pluginSwitching = false;
 
   /* ------------------------------------------------------------------ */
   /* Theme                                                               */
@@ -120,40 +146,66 @@
     return window.sidecar && typeof window.sidecar.fetch === "function" ? window.sidecar.fetch.bind(window.sidecar) : null;
   }
 
-  async function api(path, body) {
+  async function api(path, body, options = {}) {
     const fetchFn = hostFetch();
     if (!fetchFn) {
       const err = new Error("host_not_detected");
       err.code = "host_not_detected";
       throw err;
     }
-    let res;
-    try {
-      res = await fetchFn(path, { method: "POST", body: JSON.stringify(body || {}) });
-    } catch {
-      const err = new Error("network_error");
-      err.code = "network_error";
-      throw err;
-    }
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-    if (!res.ok) {
-      if (res.status === 401) {
-        const err = new Error("unauthorized");
-        err.code = "unauthorized";
-        err.status = 401;
+    const controller = new AbortController();
+    let timeout;
+    let onAbort;
+    // Some host fetch implementations ignore signal. Race the entire response,
+    // including JSON decoding, so cancellation and deadlines still release callers.
+    const interrupted = new Promise((_, reject) => {
+      const cancel = (code) => {
+        const err = new Error(code);
+        err.code = code;
+        reject(err);
+        controller.abort();
+      };
+      onAbort = () => cancel("request_aborted");
+      if (options.signal?.aborted) onAbort();
+      else {
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+        const timeoutMs = options.timeoutMs === undefined ? SHORT_REQUEST_TIMEOUT_MS : options.timeoutMs;
+        if (timeoutMs > 0) timeout = setTimeout(() => cancel("request_timeout"), timeoutMs);
+      }
+    });
+    const response = async () => {
+      if (controller.signal.aborted) return null;
+      let res;
+      try {
+        const requestOptions = { method: "POST", body: JSON.stringify(body || {}), signal: controller.signal };
+        if (options.timeoutMs !== undefined) requestOptions.timeoutMs = options.timeoutMs;
+        res = await fetchFn(path, requestOptions);
+      } catch {
+        const err = new Error("network_error");
+        err.code = "network_error";
         throw err;
       }
-      const err = new Error((data && data.error) || `http_${res.status}`);
-      err.code = err.message;
-      err.status = res.status;
-      throw err;
+      let data = null;
+      try {
+        data = await res.json();
+      } catch {
+        data = null;
+      }
+      if (!res.ok) {
+        const err = new Error(res.status === 401 ? "unauthorized" : (data && data.error) || `http_${res.status}`);
+        err.code = err.message;
+        err.status = res.status;
+        throw err;
+      }
+      return data;
+    };
+    try {
+      // Promise.race observes late rejections from hosts that cannot cancel work.
+      return await Promise.race([interrupted, response()]);
+    } finally {
+      clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", onAbort);
     }
-    return data;
   }
 
   /* ------------------------------------------------------------------ */
@@ -205,14 +257,31 @@
     failed: "失败",
     timeout: "超时结束",
     cancelled: "已取消",
+    exited: "进程已退出",
     exited_unconfirmed: "进程已退出 · 最终状态待确认",
     unknown: "未知状态"
   });
 
   function stateBadgeClass(ds) {
     if (ds === "finished" || ds === "running_writing" || ds === "running_no_result") return "ok";
-    if (ds === "failed" || ds === "timeout" || ds === "exited_unconfirmed") return "err";
+    if (ds === "failed" || ds === "timeout" || ds === "exited" || ds === "exited_unconfirmed") return "err";
     return "warn";
+  }
+
+  function taskDisplayState(task) {
+    if (task && task.statusRaw === "running") {
+      return task.resultAvailable ? "running_writing" : "running_no_result";
+    }
+    return task && task.displayState;
+  }
+
+  function taskElapsedSeconds(task) {
+    if (!task) return null;
+    if (typeof task.elapsedSec === "number" && Number.isFinite(task.elapsedSec)) return task.elapsedSec;
+    if (task.statusRaw === "running" && typeof task.runStartedAt === "number") {
+      return Math.max(0, Date.now() / 1000 - task.runStartedAt);
+    }
+    return null;
   }
 
   function outcomeLabel(v) {
@@ -231,9 +300,16 @@
       EIO: "读写设置文件失败",
       host_not_detected: "未检测到宿主注入（请从 Antigravity 侧边栏打开本面板）",
       network_error: "网络请求失败",
+      request_timeout: "请求超时（服务端操作可能仍在继续，请先刷新状态确认）",
+      request_aborted: "请求已取消",
+      workspace_required: "未获取到当前工作区，未执行账号重建",
       payload_too_large: "请求体过大",
       invalid_task_id: "任务 ID 格式不正确",
       task_not_found: "未找到该任务",
+      agy_not_found: "未找到 agy 命令，请在反重力的插件管理中操作",
+      switch_failed: "agy 命令执行失败，请在反重力的插件管理中操作",
+      switch_timeout: "agy 命令尚未返回，请稍后刷新状态确认",
+      switch_unconfirmed: "命令已执行，但宿主记录的状态没有变化",
       unauthorized: "宿主未提供访问令牌（请从 Antigravity 侧边栏打开本面板，而不是直接访问本地地址）"
     };
     return map[reason] || reason;
@@ -300,28 +376,35 @@
 
   function uriToPath(uri) {
     try {
-      if (typeof uri !== "string" || !uri.startsWith("file://")) return null;
+      if (typeof uri !== "string" || !/^file:\/\//i.test(uri)) return null;
       const u = new URL(uri);
-      if (u.hostname && u.hostname !== "localhost") return null;
+      if (u.protocol !== "file:" || (u.hostname && u.hostname !== "localhost")) return null;
       const p = decodeURIComponent(u.pathname);
-      return p && p.startsWith("/") ? p : null;
+      return p && p.startsWith("/") && !p.includes("\0") ? p : null;
     } catch {
       return null;
     }
   }
 
-  async function getWorkspacePaths() {
+  async function getWorkspacePaths(signal) {
+    let timeout;
+    let onAbort;
     try {
-      if (!window.sidecar || typeof window.sidecar.getWorkspaceUris !== "function") return [];
+      if (signal?.aborted || !window.sidecar || typeof window.sidecar.getWorkspaceUris !== "function") return [];
       // The preload resolves this once the host pushes the initial
       // workspace-change message; never let polling hang if that is missing.
-      const uris = await Promise.race([
-        window.sidecar.getWorkspaceUris(),
-        new Promise((resolve) => setTimeout(() => resolve([]), 700))
-      ]);
+      const unavailable = new Promise((resolve) => {
+        timeout = setTimeout(() => resolve([]), 700);
+        onAbort = () => resolve([]);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      const uris = await Promise.race([window.sidecar.getWorkspaceUris(), unavailable]);
       return [...new Set((Array.isArray(uris) ? uris : []).map(uriToPath).filter(Boolean))];
     } catch {
       return [];
+    } finally {
+      clearTimeout(timeout);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -336,9 +419,12 @@
   function renderSettings(s) {
     const st = s.settings || { readable: false, reason: "unknown", settings: null };
     clear(els.settingsError);
+    const note = st.readable ? `下次派发使用 ${st.settings.requestedModel}，不影响正在执行的任务。` : "设置读取失败，请在下方设置中恢复。";
+    if ($("model-note").textContent !== note) $("model-note").textContent = note;
     if (!st.readable) {
+      els.riskDialog.hidden = true;
       els.settingsError.hidden = false;
-      els.settingsError.textContent = `设置未读取（原因：${reasonLabel(st.reason)}）。Hook 不会注入委派提示；这不影响你手动调用 GeminiDock。`;
+      els.settingsError.textContent = `设置未读取（原因：${reasonLabel(st.reason)}）。主会话工具暂停，请先恢复设置。`;
       els.settingsSource.textContent = "";
       els.reset.hidden = false;
       els.toggleHint.disabled = true;
@@ -365,23 +451,62 @@
     els.revoke.textContent = "撤回风险确认";
     revokeArmed = false;
     els.reset.hidden = st.source === "default";
-    els.riskText.textContent = (s.riskNotice && s.riskNotice.text) || "";
-    els.riskDialog.hidden = true;
+    const riskText = (s.riskNotice && s.riskNotice.text) || "";
+    if (els.riskText.textContent !== riskText) els.riskText.textContent = riskText;
+    if (st.riskAcknowledged || st.settings.autoDelegateHint) els.riskDialog.hidden = true;
 
     const scope = s.hookScope || { status: "pending-m0", verified: [] };
     if (scope.status !== "verified") {
-      els.hookScope.textContent = "Hook 注入范围：待 M0 验证（验证前不向任何会话注入；开启后仅对新会话生效，已存在会话不追溯）";
+      els.hookScope.textContent = "Hook 注入范围：待 M0 验证（验证前不向任何会话注入；验证通过后从下一个已验证的 Hook 回调起生效）";
     } else {
       const parts = scope.verified.map((v) =>
-        (v.sessionKinds || []).includes("*") ? `${v.surface} · 会话启动 + 每轮提醒` : `${v.surface}/${(v.sessionKinds || []).join("+")}`
+        (v.sessionKinds || []).includes("*") ? `${v.surface} · 会话启动 + 按请求去重` : `${v.surface}/${(v.sessionKinds || []).join("+")}`
       );
-      els.hookScope.textContent = `Hook 注入范围：${parts.join("、") || "无"}（启动提示对新会话生效；每轮提醒对已存在会话从下一条消息起生效）`;
+      els.hookScope.textContent = `Hook 注入范围：${parts.join("、") || "无"}（仅主会话；策略更新后重新提示）`;
     }
+  }
+
+  function renderSignals(s, task) {
+    const delegation = s.delegation || {};
+    const settingEnabled = Boolean(s.settings && s.settings.settings && s.settings.settings.autoDelegateHint);
+    const delegationEnabled = delegation.enabled === undefined ? settingEnabled : delegation.enabled;
+    if (delegationEnabled === true) {
+      const model = delegation.requestedModel ? ` · ${delegation.requestedModel}` : "";
+      els.delegation.textContent = `自动委派已启用${model} · Gemini 执行与复核，反重力最终验收`;
+    } else if (delegationEnabled === false) {
+      els.delegation.textContent = "自动委派：未启用";
+    } else {
+      els.delegation.textContent = "自动委派：状态未知";
+    }
+    if (delegation.confirmationRequired === true) {
+      els.delegation.textContent += " · 需要确认";
+    }
+
+    const last = s.hook && s.hook.lastObservation;
+    if (delegation.lastInjectionAt || last?.decided === "inject") {
+      const at = delegation.lastInjectionAt || (last && last.at);
+      const surface = last && last.surface ? ` · ${last.surface}` : "";
+      els.hookInjection.textContent = `最近 Hook：提示已送达${at ? ` · ${fmtLocal(at)}` : ""}${surface} · 不代表任务已经派发`;
+    } else {
+      els.hookInjection.textContent = "最近 Hook：尚无提示送达记录";
+    }
+
+    els.waitPolicy.textContent = "无限期等待";
+    els.waitPolicy.title = "等待原任务完成，不因耗时或读不到进度而退出；需要确认时请在客户端处理。";
+
+    const displayState = taskDisplayState(task);
+    els.taskProgress.textContent = task
+      ? (STATE_LABELS[displayState] || "未知状态")
+      : "等待任务状态";
+    els.taskElapsed.textContent = task ? fmtElapsed(taskElapsedSeconds(task)) : "—";
   }
 
   function renderTask(task) {
     clear(els.currentTask);
     els.currentMeta.textContent = "";
+    els.currentError.hidden = true;
+    els.currentError.textContent = "";
+    renderSignals(state || {}, task);
     if (!task) {
       els.currentTask.className = "empty";
       els.currentTask.textContent =
@@ -398,7 +523,8 @@
     const rows = [];
 
     // Identity + status badges
-    const statusNodes = [el("span", { class: "id", text: task.taskId || "（无 task_id）" }), badge(STATE_LABELS[task.displayState] || "未知状态", stateBadgeClass(task.displayState))];
+    const displayState = taskDisplayState(task);
+    const statusNodes = [el("span", { class: "id", text: task.taskId || "（无 task_id）" }), badge(STATE_LABELS[displayState] || "未知状态", stateBadgeClass(displayState))];
     if (!task.statusKnown) statusNodes.push(badge(`status=${task.statusRaw ?? "null"}（未知状态）`, "warn"));
     if (task.appStateRaw && task.appStateKnown === false) statusNodes.push(badge(`app_state=${task.appStateRaw}（未知）`, "neutral"));
     if (task.attention) statusNodes.push(badge("需要用户确认", "warn"));
@@ -423,7 +549,7 @@
       kvRow("时间", [
         `排队 ${task.queuedAt != null ? fmtWhen(task.queuedAt) : "未知"} · `,
         `开始 ${task.runStartedAt != null ? fmtWhen(task.runStartedAt) : "未知"} · `,
-        `耗时 ${fmtElapsed(task.elapsedSec ?? (task.runStartedAt ? Date.now() / 1000 - task.runStartedAt : null))}`,
+        `耗时 ${fmtElapsed(taskElapsedSeconds(task))}`,
         task.redispatchCount != null ? ` · 重派 ${task.redispatchCount}` : "",
         task.qualityFollowupCount != null ? ` · 质量追问 ${task.qualityFollowupCount}` : ""
       ])
@@ -446,6 +572,8 @@
     }
     rows.push(kvRow("结果", resultNodes));
     if (task.errorSummary) {
+      els.currentError.hidden = false;
+      els.currentError.textContent = `错误原因：${task.errorSummary}`;
       rows.push(kvRow("原因", el("span", { text: task.errorSummary })));
       if (/空闲可复用会话|prepare-pool|退出码 13/.test(task.errorSummary)) {
         const slots = task.workspaceIdleSlots;
@@ -495,10 +623,10 @@
     els.mcpLine.textContent = `GeminiDock MCP：${s.geminiDockMcp ? s.geminiDockMcp.note : "未知"}`;
     const last = s.hook && s.hook.lastObservation;
     if (last) {
-      const kindLabel = last.event === "PreInvocation" ? "每轮提醒" : "会话启动";
+      const kindLabel = last.event === "PreInvocation" ? "请求提醒" : "会话启动";
       const modelLabel = last.modelName ? ` · 模型 ${last.modelName}` : "";
-      const decision = last.decided === "inject" ? "已注入" : `未注入（${last.reason}）`;
-      els.hookLast.textContent = `Hook 观察：最近一次 ${fmtLocal(last.at)} · ${kindLabel} · 宿主 ${last.surface} · 会话 ${last.kind}${last.subagent ? " · 子代理" : ""}${modelLabel} · ${decision}`;
+      const delivery = last.decided === "inject" ? "提示已送达" : `未送达（${last.reason}）`;
+      els.hookLast.textContent = `Hook 观察：最近一次 ${fmtLocal(last.at)} · ${kindLabel} · 宿主 ${last.surface} · 会话 ${last.kind}${last.subagent ? " · 子代理" : ""}${modelLabel} · ${delivery} · 不代表任务已经派发`;
     } else {
       els.hookLast.textContent = "Hook 观察：尚无记录（启用插件并新开会话后出现）";
     }
@@ -549,6 +677,9 @@
       : scoped
         ? "本工作区暂无其他任务"
         : "";
+    if (state && state.scanLimited) {
+      els.recentMeta.textContent += `${els.recentMeta.textContent ? " · " : ""}任务扫描已截断，部分记录可能未显示`;
+    }
     if (list.length === 0) {
       els.recentList.append(el("li", { class: "empty", text: scoped ? "本工作区暂无其他任务" : "暂无其他任务" }));
       return;
@@ -561,8 +692,8 @@
         [
           el("span", { class: "line1" }, [
             el("span", { class: "id", text: t.taskId || "?" }),
-            badge(STATE_LABELS[t.displayState] || `未知（${t.statusRaw ?? "?"}）`, stateBadgeClass(t.displayState)),
-            el("span", { class: "when", text: `${fmtWhen(t.queuedAt)} · ${fmtElapsed(t.elapsedSec)}` })
+            badge(STATE_LABELS[taskDisplayState(t)] || `未知（${t.statusRaw ?? "?"}）`, stateBadgeClass(taskDisplayState(t))),
+            el("span", { class: "when", text: `${fmtWhen(t.queuedAt)} · ${fmtElapsed(taskElapsedSeconds(t))}` })
           ]),
           el("span", { class: "what", text: what }),
         ]
@@ -572,9 +703,134 @@
     }
   }
 
+  const usageRange = $("usage-range");
+  const quotaNames = { "gemini-5h": "Gemini · 5 小时", "gemini-weekly": "Gemini · 本周", "3p-5h": "其他模型 · 5 小时", "3p-weekly": "其他模型 · 本周" };
+  const asNumber = n => Number.isFinite(n) ? n.toLocaleString("zh-CN") : "—";
+  const percent = v => Number.isFinite(v) ? `${(v * 100).toFixed(2)}%` : "—";
+  const timeLabel = t => new Date(t).toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+  });
+  let selectedRequest = null;
+  let renderedUsage = "";
+  let optionsKey = "";
+  let lastUsage;
+  let quotaRun = 0;
+
+  function points(value) {
+    if (!Number.isFinite(value)) return "—";
+    if (value > 0 && value < 0.001) return "<0.001";
+    return value.toLocaleString("zh-CN", { maximumFractionDigits: 3 });
+  }
+
+  function renderUsage(usage) {
+    lastUsage = usage;
+    const requests = usage?.requests || [];
+    const scope = usage?.scope === "latest" ? "本机最近会话" : "当前会话";
+    const options = JSON.stringify([scope, requests.map(t => t.startedAt)]);
+    if (optionsKey !== options) {
+      optionsKey = options;
+      clear(usageRange);
+      requests.forEach((t, i) => usageRange.append(el("option", { value: String(t.startedAt),
+        text: `${i === 0 ? "最新 · " : ""}${timeLabel(t.startedAt)}` })));
+      usageRange.hidden = !requests.length;
+      $("usage-scope").textContent = scope;
+    }
+    const turn = requests.find(t => t.startedAt === selectedRequest) || requests[0];
+    if (!turn || turn === requests[0]) selectedRequest = null;
+    const key = JSON.stringify([turn, usage?.reason]);
+    if (renderedUsage === key) return;
+    renderedUsage = key;
+    const body = $("usage-body");
+    const detail = $("usage-detail");
+    clear(body);
+    clear(detail);
+    $("usage-more").hidden = !turn;
+    body.className = turn ? "" : "empty";
+    if (!turn) {
+      body.append(el("p", { text: usage?.reason === "unavailable" ? "用量记录暂时无法读取。" : "暂无请求记录。可先查余额，开启委派后按请求记录用量。" }));
+      return;
+    }
+    usageRange.value = String(turn.startedAt);
+    const phase = turn.finishedAt ? "已结束" : turn.waiting ? "等待客户端" : "尚未结束";
+    body.append(el("p", { class:"usage-model", text: `${phase} · ${turn.models.join(" / ") || "模型未知"}${turn.partial ? " · 记录不完整" : ""}` }));
+    const stats = el("dl", {class:"usage-counts"});
+    for (const [label, n] of [["主模型生成",turn.generations], ["派发",turn.dispatches], ["状态查询",turn.statusQueries], ["拦截",turn.blockedCount]]) {
+      stats.append(el("div",{},[el("dt",{text:label}),el("dd",{text:asNumber(n)})]));
+    }
+    body.append(stats);
+    const table = el("table", {class:"quota-table", "aria-label":"请求开始与结束时的账户剩余额度"});
+    const headings = ["额度窗口", "开始剩余", "结束剩余", "消耗¹"];
+    table.append(el("thead",{},el("tr",{},headings.map(text => el("th", {scope:"col",text})))));
+    const rows = el("tbody");
+    const notes = new Set();
+    let windows = 0;
+    for (const [bucket, label] of Object.entries(quotaNames)) {
+      const before = turn.before?.values?.[bucket];
+      const after = turn.after?.values?.[bucket];
+      if (!before && !after) continue;
+      windows++;
+      const used = turn.quotaUsedPoints?.[bucket];
+      if (!Number.isFinite(used)) {
+        if (!turn.finishedAt) notes.add("结束后计算");
+        else if (!before || !after) notes.add("缺少样本");
+        else if (!before.reset || !after.reset) notes.add("重置时间未知");
+        else if (before.reset !== after.reset || before.reset <= turn.after.at) notes.add("窗口变化");
+        else notes.add("样本不可比");
+      }
+      rows.append(el("tr",{},[el("th",{scope:"row",text:label}),el("td",{text:percent(before?.remaining)}),
+        el("td",{text:percent(after?.remaining)}), el("td",{text:points(used)})]));
+    }
+    if (windows) {
+      table.append(rows); body.append(table);
+      body.append(el("p", { class:"hint", text:`¹ 单位：百分点${notes.size ? "。—：" + [...notes].join("、") : ""}` }));
+    } else body.append(el("p", {class:"hint",text:"暂无可比额度样本，未计为零。"}));
+    const items = [ ["追问",turn.followups], ["本地等待",turn.waiters], ["只读",turn.reads], ["直接实作",turn.directWork],
+      ["原生子代理",turn.nativeAgents], ["定时或进度操作",turn.schedules], ["输入 Token",turn.tokens?.input_tokens],
+      ["输出 Token",turn.tokens?.output_tokens], ["缓存读取 Token",turn.tokens?.cache_read_tokens] ];
+    detail.append(el("dl", { class:"usage-lines" }, items.flatMap(([label,n])=>[el("dt",{text:label}),el("dd",{text:asNumber(n)})])));
+    detail.append(el("p",{class:"hint",text:`${turn.tokensPartial ? "Token 样本不完整。" : ""}Token 按宿主原始计数分列，未记录的项目显示 —，不换算额度。`}));
+    if (turn.taskIds.length) detail.append(el("p",{class:"hint",text:`关联任务：${turn.taskIds.join("、")}（按请求合并）`}));
+    for (const [label,sample] of [["开始采样",turn.before],["结束采样",turn.after]]) {
+      if (sample?.at) detail.append(el("p",{class:"hint",text:`${label}：${timeLabel(sample.at)}`}));
+    }
+  }
+
+  usageRange.addEventListener("change", () => {
+    selectedRequest = Number(usageRange.value);
+    renderUsage(lastUsage);
+  });
+
+  $("btn-quota").addEventListener("click", async () => {
+    const button = $("btn-quota");
+    const live = $("quota-live");
+    const generation = ++quotaRun;
+    button.disabled = true;
+    live.hidden = false;
+    live.textContent = "正在查询官方账户额度…";
+    try {
+      const { balance } = await api("/api/quota", {}, {timeoutMs:0});
+      if (generation !== quotaRun) return;
+      if (!balance) {
+        live.textContent = "未取得账户额度，请检查 agy 登录状态。";
+        return;
+      }
+      live.textContent = `当前剩余 · ${timeLabel(balance.at)}`;
+      for (const [bucket, label] of Object.entries(quotaNames)) {
+        const value = balance.values?.[bucket];
+        if (value) live.append(el("div", {class:"row"},[el("span",{text:label}),el("strong",{text:percent(value.remaining)})]));
+      }
+    } catch {
+      if (generation === quotaRun) live.textContent = "查询失败，已保留请求记录。";
+    } finally {
+      if (generation === quotaRun) button.disabled = false;
+    }
+  });
+
   function render(s) {
     state = s;
+    renderUsage(s.usage);
     setConn("当前连接正常", "ok");
+    renderPlugin(s.plugin?.enabled === false);
     renderSettings(s);
     renderTask(s.currentTask);
     renderEnv(s);
@@ -587,43 +843,50 @@
 
   async function inspect(taskId) {
     if (!taskId) return;
+    const generation = workspaceGeneration;
     try {
       const res = await api("/api/tasks/inspect", { taskId });
+      if (generation !== workspaceGeneration) return;
       renderTask(res.task);
       els.currentMeta.textContent = `手动读取 · ${res.task.taskId}`;
     } catch (e) {
-      toast(`读取失败：${reasonLabel(e.code)}`);
+      if (generation === workspaceGeneration) toast(`读取失败：${reasonLabel(e.code)}`);
     }
   }
 
   async function saveSettings(patch, successText) {
-    if (actionBusy) return;
-    actionBusy = true;
+    if (savingSettings) return;
+    savingSettings = true;
+    for (const b of els.modelSeg.querySelectorAll("button")) b.disabled = true;
     try {
       const res = await api("/api/settings", patch);
+      settingsRevision++;
       if (state) {
         state.settings = res.settings;
         state.hookScope = res.hookScope;
+        const saved = res.settings.settings;
+        state.delegation = { ...state.delegation, enabled: saved.autoDelegateHint, requestedModel: saved.requestedModel,
+          confirmationRequired: saved.autoDelegateHint && !res.settings.riskAcknowledged };
+        renderSignals(state, state.currentTask);
       }
-      renderSettings(state || { settings: res.settings, hookScope: res.hookScope });
       if (successText) toast(successText);
     } catch (e) {
       toast(`保存失败：${reasonLabel(e.code)}`);
-      renderSettings(state || {});
     } finally {
-      actionBusy = false;
+      savingSettings = false;
+      if (state) renderSettings(state);
     }
   }
 
   els.toggleHint.addEventListener("click", () => {
-    if (!state || !state.settings || !state.settings.readable || actionBusy) return;
+    if (!state || !state.settings || !state.settings.readable || savingSettings) return;
     const on = state.settings.settings.autoDelegateHint;
     if (on) {
-      saveSettings({ autoDelegateHint: false }, "已关闭自动委派提示（仅停止注入提示，不影响手动调用 MCP）");
+      saveSettings({ autoDelegateHint: false }, "已关闭自动委派提示（已解除主会话门禁，保留手动 MCP）");
       return;
     }
     if (state.settings.riskAcknowledged) {
-      saveSettings({ autoDelegateHint: true }, "已开启自动委派提示（仅对新会话生效）");
+      saveSettings({ autoDelegateHint: true }, "已开启自动委派提示（从下一个已验证的 Hook 回调起生效）");
       return;
     }
     els.riskDialog.hidden = false;
@@ -635,7 +898,7 @@
 
   els.riskConfirm.addEventListener("click", () => {
     els.riskDialog.hidden = true;
-    saveSettings({ autoDelegateHint: true, acknowledgeRisk: true }, "已确认风险说明并开启自动委派提示（仅对新会话生效）");
+    saveSettings({ autoDelegateHint: true, acknowledgeRisk: true }, "已确认风险说明并开启自动委派提示（从下一个已验证的 Hook 回调起生效）");
   });
 
   els.modelSeg.addEventListener("click", (ev) => {
@@ -662,40 +925,109 @@
     inspect(id);
   });
 
+  function actionIsCurrent(run) {
+    return activeActionController === run.controller && run.workspaceGeneration === actionWorkspaceGeneration && run.generation === actionRunGeneration;
+  }
+
+  function beginWait(button, stopButton, progress, label) {
+    if (actionBusy) return null;
+    actionBusy = true;
+    actionRunGeneration += 1;
+    const run = {
+      controller: new AbortController(),
+      generation: actionRunGeneration,
+      workspaceGeneration: actionWorkspaceGeneration,
+      button,
+      stopButton,
+      progress,
+      label,
+      stopped: false
+    };
+    activeActionController = run.controller;
+    waitSeconds = 0;
+    button.disabled = true;
+    button.textContent = `${label}中…`;
+    stopButton.hidden = false;
+    progress.hidden = false;
+    progress.textContent = "已等待 00:00 · 持续等待，直到完成或手动停止";
+    waitTimer = setInterval(() => {
+      if (activeActionController !== run.controller) return;
+      waitSeconds += 1;
+      progress.textContent = `已等待 ${fmtElapsed(waitSeconds)} · 持续等待，直到完成或手动停止`;
+    }, WAIT_TICK_MS);
+    return run;
+  }
+
+  function finishWait(run) {
+    if (!run || activeActionController !== run.controller) return;
+    clearInterval(waitTimer);
+    waitTimer = null;
+    activeActionController = null;
+    actionBusy = false;
+    run.button.disabled = false;
+    run.button.textContent = run.label === "诊断" ? "运行诊断" : run.label === "预建" ? "预建槽位" : "检测并重建";
+    run.stopButton.hidden = true;
+    if (run.stopped) {
+      run.progress.hidden = false;
+      run.progress.textContent = "已停止面板等待 · 后台操作可能仍在继续 · 可刷新状态确认";
+    } else {
+      run.progress.hidden = true;
+    }
+  }
+
+  function stopActiveWait() {
+    if (!activeActionController) return;
+    const run = activeActionController.__run;
+    if (run) run.stopped = true;
+    actionRunGeneration += 1;
+    activeActionController.abort();
+    if (run) finishWait(run);
+  }
+
+  function registerRun(run) {
+    if (run) run.controller.__run = run;
+    return run;
+  }
+
+  els.stopDiag.addEventListener("click", stopActiveWait);
+  els.stopPrepare.addEventListener("click", stopActiveWait);
+  els.stopAccount.addEventListener("click", stopActiveWait);
+
   els.diag.addEventListener("click", async () => {
-    els.diag.disabled = true;
-    els.diag.textContent = "诊断中…";
+    const run = registerRun(beginWait(els.diag, els.stopDiag, els.diagProgress, "诊断"));
+    if (!run) return;
     try {
-      const res = await api("/api/health-check", {});
+      const res = await api("/api/health-check", {}, { signal: run.controller.signal, timeoutMs: 0 });
+      if (!actionIsCurrent(run)) return;
       if (state) state.lastDiagnostic = res;
       if (state) renderEnv(state);
     } catch (e) {
-      toast(`诊断失败：${reasonLabel(e.code)}`);
+      if (actionIsCurrent(run) && e.code !== "request_aborted") toast(`诊断失败：${reasonLabel(e.code)}`);
     } finally {
-      els.diag.disabled = false;
-      els.diag.textContent = "运行环境诊断";
+      finishWait(run);
     }
   });
 
   els.prepare.addEventListener("click", async () => {
-    if (actionBusy) return;
-    actionBusy = true;
-    els.prepare.disabled = true;
-    els.prepare.textContent = "预建中…";
+    const run = registerRun(beginWait(els.prepare, els.stopPrepare, els.prepareProgress, "预建"));
+    if (!run) return;
     const results = [];
     try {
-      const paths = await getWorkspacePaths();
+      const paths = await getWorkspacePaths(run.controller.signal);
+      if (!actionIsCurrent(run)) return;
       if (paths.length === 0) {
         toast("未获取到当前对话的工作区目录（请从 Antigravity 会话中的面板打开后重试）");
         return;
       }
       for (const dir of paths) {
         try {
-          const res = await api("/api/prepare-pool", { dir, confirm: true });
+          const res = await api("/api/prepare-pool", { dir, confirm: true }, { signal: run.controller.signal, timeoutMs: 0 });
           results.push({ dir, ...res });
         } catch (e) {
+          if (e.code === "request_aborted") return;
           results.push({ dir, ok: false, error: e.code });
         }
+        if (!actionIsCurrent(run)) return;
       }
       els.prepareResult.hidden = false;
       els.prepareResult.className = `notice ${results.every((r) => r.ok) ? "info" : "error"}`;
@@ -707,49 +1039,126 @@
         })
         .join("\n");
     } finally {
-      actionBusy = false;
-      els.prepare.disabled = false;
-      els.prepare.textContent = "为当前工作区预建槽位";
+      finishWait(run);
     }
   });
 
   els.account.addEventListener("click", async () => {
-    if (actionBusy) return;
-    actionBusy = true;
-    els.account.disabled = true;
-    els.account.textContent = "检测中…";
+    const run = registerRun(beginWait(els.account, els.stopAccount, els.accountProgress, "账号同步"));
+    if (!run) return;
     try {
-      const workspaces = await getWorkspacePaths();
-      const res = await api("/api/account/sync", { workspaces, rebuild: true });
+      const workspaces = await getWorkspacePaths(run.controller.signal);
+      if (!actionIsCurrent(run)) return;
+      if (workspaces.length === 0) {
+        toast("未获取到当前对话的工作区目录，未执行账号重建（请从 Antigravity 会话中的面板打开后重试）");
+        return;
+      }
+      const res = await api("/api/account/sync", { workspaces, rebuild: true }, { signal: run.controller.signal, timeoutMs: 0 });
+      if (!actionIsCurrent(run)) return;
       els.accountResult.hidden = false;
       const lines = [];
+      if (res.ok === false) lines.push(`同步失败（${reasonLabel(res.error || "unknown")}）`);
       lines.push(
         `账号：${res.alias ?? "未知"}${
           res.changed ? `（检测到由 ${res.previousAlias} 切换）` : res.previousAlias ? `（上次 ${res.previousAlias}，未变化）` : "（首次记录）"
         }`
       );
       const pr = res.poolReset || {};
+      const resetFailed = Boolean(pr.reason && pr.reason !== "no_pool");
       if (pr.reset) lines.push(`旧槽位：已备份并清理 ${pr.removed} 个空闲槽位（保留忙碌 ${pr.kept} 个）`);
       else if (pr.reason === "no_pool") lines.push("旧槽位：当前没有会话池文件");
+      else if (resetFailed) lines.push(`旧槽位：清理失败（${reasonLabel(pr.reason)}）`);
+      else if (!res.poolReset) lines.push("旧槽位：未返回清理结果");
       else lines.push("旧槽位：无需清理");
       const p = res.prepared;
-      if (!p) lines.push("槽位：未获取到当前工作区，跳过重建");
+      if (!p) lines.push(res.ok === false || resetFailed ? "槽位：未执行重建" : "槽位：未返回重建结果");
       else if (p.needed === false) lines.push(`槽位：${p.summary || "当前工作区已有空闲槽位，无需重建"}`);
       else if (p.ok) lines.push(`槽位：已重建（${p.elapsedMs} ms）${p.summary ? " · " + String(p.summary).split("\n").filter(Boolean).pop() : ""}`);
       else lines.push(`槽位：重建失败（${prepareErrorLabel(p.error || p.exitCode)}）${p.summary ? " · " + p.summary : ""}`);
-      els.accountResult.className = `notice ${p && p.ok === false ? "error" : "info"}`;
+      els.accountResult.className = `notice ${res.ok === false || resetFailed || (p && p.ok === false) ? "error" : "info"}`;
       els.accountResult.textContent = lines.join("\n");
-      void poll();
+      requestPoll();
     } catch (e) {
-      toast(`检测失败：${reasonLabel(e.code)}`);
+      if (actionIsCurrent(run) && e.code !== "request_aborted") toast(`检测失败：${reasonLabel(e.code)}`);
     } finally {
-      actionBusy = false;
-      els.account.disabled = false;
-      els.account.textContent = "检测账号并重建槽位";
+      finishWait(run);
     }
   });
 
-  els.refresh.addEventListener("click", () => poll());
+  // Master switch. The panel can only turn the plugin off: once the host unloads
+  // it, this sidecar is gone and re-enabling happens in Antigravity itself.
+  const PLUGIN_OFF_TEXT = "插件已关闭，设置和任务记录已保留。已打开的会话可能仍带旧提示，建议新开会话。";
+  const PLUGIN_ENABLE_TEXT = "\n重新启用：在反重力的插件管理中打开，或在终端运行 agy plugin enable geminidock-panel";
+
+  function renderPlugin(off, message = PLUGIN_OFF_TEXT) {
+    const wasOff = pluginOff;
+    pluginOff = off;
+    const toggle = $("toggle-plugin");
+    toggle.setAttribute("aria-checked", off ? "false" : "true");
+    toggle.disabled = off || pluginSwitching;
+    $("plugin-off").hidden = !off;
+    if (off) {
+      $("plugin-dialog").hidden = true;
+      $("plugin-note").textContent = "面板已停止自动刷新。";
+      $("plugin-off").textContent = message + PLUGIN_ENABLE_TEXT;
+      setConn("插件已停用或断开", "muted");
+      stopPoll();
+    } else {
+      $("plugin-note").textContent = pluginSwitching ? "正在关闭…" : "已启用。关闭后整个插件停止加载。";
+      if (wasOff) startPoll();
+    }
+  }
+
+  $("toggle-plugin").addEventListener("click", () => {
+    if (pluginOff || pluginSwitching) return;
+    if (actionBusy) {
+      toast("有操作正在进行，请等它完成后再关闭插件");
+      return;
+    }
+    $("plugin-dialog").hidden = false;
+  });
+
+  $("btn-plugin-cancel").addEventListener("click", () => {
+    $("plugin-dialog").hidden = true;
+  });
+
+  $("btn-plugin-confirm").addEventListener("click", async () => {
+    if (pluginOff || pluginSwitching) return;
+    if (actionBusy) {
+      toast("有操作正在进行，请等它完成后再关闭插件");
+      return;
+    }
+    pluginSwitching = true;
+    $("plugin-dialog").hidden = true;
+    renderPlugin(false);
+    let off = false;
+    let message;
+    try {
+      const res = await api("/api/plugin/disable", { confirm: true }, { timeoutMs: 0 });
+      off = res?.ok === true || res?.enabled === false;
+      if (!off) toast(`关闭失败：${reasonLabel(res?.error || "switch_unconfirmed")}`);
+    } catch (e) {
+      // The host may stop the sidecar before its reply arrives.
+      if (e.code === "network_error") {
+        off = true;
+        message = "面板连接已断开，插件可能已关闭，但未收到确认。请在反重力的插件管理中核实，或点「刷新状态」重试。";
+      } else toast(`关闭失败：${reasonLabel(e.code)}`);
+    } finally {
+      pluginSwitching = false;
+      if (off) {
+        // Drop any poll that started before the switch.
+        workspaceGeneration += 1;
+        inFlightController?.abort();
+        if (!pluginOff) renderPlugin(true, message);
+      } else renderPlugin(pluginOff);
+    }
+  });
+
+  els.refresh.addEventListener("click", () => {
+    workspaceGeneration += 1;
+    inFlightController?.abort();
+    requestPoll();
+  });
 
   /* ------------------------------------------------------------------ */
   /* Polling                                                             */
@@ -762,19 +1171,40 @@
       return;
     }
     inFlight = true;
+    const generation = workspaceGeneration;
+    const controller = new AbortController();
+    inFlightController = controller;
     try {
-      const workspaces = await getWorkspacePaths();
-      render(await api("/api/state", { workspaces }));
+      const workspaces = await getWorkspacePaths(controller.signal);
+      if (generation !== workspaceGeneration || controller.signal.aborted) return;
+      const revision = settingsRevision;
+      const id = window.sidecar?.conversationId;
+      const query = { workspaces };
+      if (typeof id === "string" && id) query.conversationId = id;
+      const snapshot = await api("/api/state", query, { signal: controller.signal, timeoutMs: SHORT_REQUEST_TIMEOUT_MS });
+      if (generation === workspaceGeneration && !controller.signal.aborted && revision === settingsRevision && !savingSettings) render(snapshot);
     } catch (e) {
-      setConn(`请求失败：${reasonLabel(e.code)}`, "err");
+      if (!controller.signal.aborted) setConn(`请求失败：${reasonLabel(e.code)}`, "err");
     } finally {
+      if (inFlightController === controller) inFlightController = null;
       inFlight = false;
+      if (pollAgain) {
+        pollAgain = false;
+        requestPoll();
+      }
     }
+  }
+
+  function requestPoll() {
+    if (document.hidden) return;
+    if (inFlight) pollAgain = true;
+    else void poll();
   }
 
   function startPoll() {
     stopPoll();
-    void poll();
+    if (document.hidden || pluginOff) return;
+    requestPoll();
     pollTimer = setInterval(() => void poll(), POLL_MS);
   }
 
@@ -784,9 +1214,33 @@
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) stopPoll();
-    else startPoll();
+    if (document.hidden) {
+      stopPoll();
+      pollAgain = false;
+      workspaceGeneration += 1;
+      inFlightController?.abort();
+    } else startPoll();
   });
+
+  if (window.sidecar && typeof window.sidecar.onWorkspaceChange === "function") {
+    window.sidecar.onWorkspaceChange(() => {
+      workspaceGeneration += 1;
+      stopActiveWait();
+      actionWorkspaceGeneration += 1;
+      inFlightController?.abort();
+      state = null;
+      quotaRun++;
+      $("btn-quota").disabled = false;
+      $("quota-live").hidden = true;
+      selectedRequest = null;
+      renderUsage(null);
+      renderTask(null);
+      renderRecent([]);
+      els.prepareResult.hidden = true;
+      els.accountResult.hidden = true;
+      requestPoll();
+    });
+  }
 
   initTheme();
   startPoll();

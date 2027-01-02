@@ -112,10 +112,12 @@ test("verified scope + enabled + acknowledged → injects a short hint with the 
     const text = out.injectSteps[0].systemMessage.systemMessage;
     assert.ok(text.includes("「Helium」"));
     assert.ok(text.includes("gemini-app"));
-    assert.ok(text.includes("不要自动重派"));
+    assert.ok(text.includes("不要重派"));
+    assert.ok(text.includes("自包含 brief"));
     assert.ok(text.includes("不要使用 Magpie"));
     assert.ok(text.includes("prepare-pool"), "hint tells the agent how to recover from a missing slot");
-    assert.ok(text.length < 1200, "hint stays short");
+    assert.ok(text.includes("不要等待用户再次手动派发"), "qualified tasks should be dispatched without another manual request");
+    assert.ok(text.length < 1400, "hint stays bounded");
     assert.ok(!JSON.stringify(out).includes("SECRET"));
     const obs = await readObservations(dataDir);
     assert.equal(obs[0].decided, "inject");
@@ -185,10 +187,10 @@ test("buildDelegationHint mentions the model and the no-redispatch rule", () => 
   const t = buildDelegationHint("Neon");
   assert.ok(t.includes("「Neon」"));
   assert.ok(t.includes("不要读取或复述 Gemini 的隐藏思维链"));
-  assert.ok(t.includes("默认委派"), "delegation is the default, not an optional suggestion");
-  assert.ok(t.includes("无需等用户开口要求"));
-  assert.ok(t.includes("call_mcp_tool") && t.includes("ServerName"), "names the actual MCP tool to call");
-  assert.ok(t.includes("不要委派 / 本地直接做"), "the user can still override per turn");
+  assert.ok(t.includes("不预做方案"), "the host does not solve the task before delegation");
+  assert.ok(t.includes("自包含 brief"));
+  assert.ok(t.includes("status"), "the hint keeps the running-task recovery path");
+  assert.ok(t.includes("用户禁止委派时不派发"), "honor opt-out without unlocking tool writes");
 });
 
 test("M0-5 observed App payload (no session-kind field) injects under the verified App scope", async () => {
@@ -224,12 +226,15 @@ test("PreInvocation reminder: injects per turn only when verified + enabled + ac
   const dataDir = await tmpDir();
   try {
     await enableHint(dataDir);
-    const out = await runPreInvocation(JSON.stringify({ ...APP_PAYLOAD, invocationNum: 2, lastUserInput: "帮我整理这组文件" }), {}, { dataDir });
+    const start = { ...APP_PAYLOAD, conversationId: "a1", invocationNum: 0, lastUserInput: "帮我整理这组文件" };
+    const out = await runPreInvocation(JSON.stringify(start), {}, { dataDir });
     assert.ok(Array.isArray(out.injectSteps) && out.injectSteps.length === 1);
     const text = out.injectSteps[0].systemMessage.systemMessage;
     assert.ok(text.includes("「Helium」"));
-    assert.ok(text.includes("默认直接调用"));
-    assert.ok(text.length < 400, "per-turn reminder stays short");
+    assert.ok(text.includes("直接调用 gemini-app MCP dispatch"));
+    assert.ok(text.includes("自包含 brief"));
+    assert.ok(text.includes("不要等待用户再次手动派发"));
+    assert.ok(text.length < 1100, "session with no prior hint receives the full policy once");
     const obs = await readObservations(dataDir, { limit: 1 });
     assert.equal(obs[0].event, "PreInvocation");
     assert.equal(obs[0].decided, "inject");
@@ -252,10 +257,10 @@ test("PreInvocation reminder: injects per turn only when verified + enabled + ac
 
 test("buildPreInvocationReminder is short and keeps the override clause", () => {
   const t = buildPreInvocationReminder("Neon");
-  assert.ok(t.includes("「Neon」"));
-  assert.ok(t.includes("call_mcp_tool"));
-  assert.ok(t.includes("本地完成"));
-  assert.ok(t.includes("不要委派 / 本地直接做"));
+  assert.ok(t.includes('model="Neon"'));
+  assert.ok(t.includes("用户禁止委派时不派发"));
+  assert.ok(t.includes("直接调用 gemini-app MCP dispatch"));
+  assert.ok(t.length < 260);
 });
 
 test("both hooks hand the conversation workspace to auto slot creation on inject", async () => {

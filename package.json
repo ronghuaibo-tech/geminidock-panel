@@ -1,10 +1,10 @@
 {
   "name": "geminidock-panel",
-  "version": "0.2.0",
+  "version": "0.5.0",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Antigravity plugin: read-only GeminiDock status panel, delegation-hint settings (SessionStart hook), and manual environment diagnostics.",
+  "description": "GeminiDock 统筹模式：Gemini 客户端执行与复核，反重力最终验收。含工具门禁、本地等待、独立审查和账户额度观测。",
   "homepage": "https://github.com/geminidock/geminidock-panel",
   "repository": {
     "type": "git",

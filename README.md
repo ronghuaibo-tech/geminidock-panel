@@ -1,134 +1,103 @@
-# Gemini 客户端控制台（geminidock-panel）
+# Gemini 客户端控制台（geminidock-panel 0.5.0）
 
-Antigravity App 侧边栏插件：**只读**查看 GeminiDock 最近任务、设置默认请求模型（Neon / Helium）与「自动委派提示」，并手动运行环境诊断。按 [设计方案 v0.3](docs/设计说明-v0.3.md) 实现。
+首页顶部保留 **客户端模型**（Neon / Helium），无需展开设置，关闭自动委派也可选择。保存后用于下一次派发，不切换正在运行的任务或反重力主会话模型。
 
-## 它做什么 / 不做什么
+Antigravity App 插件。反重力负责委派与最终验收，Gemini.app 通过 GeminiDock 任务模式执行、测试、复核和返工。面板展示本机任务，不派发、不取消、不重派。需 macOS、Node.js ≥20、已登录的 Gemini.app、已关联的项目目录、辅助功能权限和配套 GeminiDock CLI / MCP。打包和离线核心验证需要 Python 3。
 
-| 做 | 不做 |
-|---|---|
-| 只读任务 JSON / 池 JSON / `result.md` 尾部，按白名单字段展示 | 不派发、不取消、不重派任务 |
-| 轮询前先比较 mtime/size/inode，变化才重读；尾部最多 8 KB / 20 行 | 不在后台调用 `check` / `read-model` / MCP `status` / AX |
-| 在**经 M0 验证**的 SessionStart 会话中注入一段委派提示（默认关闭） | 不阻止你直接调用 `gemini-app` MCP |
-| 显示「请求模型」与「派发前客户端界面读值」 | 不声称服务端实际执行模型；不读取思维链 |
-| 用户点击时运行诊断并逐项标注副作用 | 不自动 chmod、不改 GeminiDock、不改 Antigravity 模型/gateway 配置 |
-| 用户点击「为当前工作区预建槽位」时运行一次 `prepare-pool`；提示里也会让主 Agent 在 exit 13 无槽位时自动预建后重试 | 不在后台轮询里自动操作 Gemini.app；不自动派发/自动重派 |
-| 报告「当前连接」是否正常 | 不显示「插件已启用」（由 Antigravity 插件管理界面表达） |
+## 日常使用
 
-## 目录
+1. 完成下方核心及插件安装并重载，在面板开启「自动委派」并确认风险。默认新装关闭；旧版已启用且确认的设置继续生效。关闭开关、撤回确认或禁用插件解除本插件门禁，不取消已有任务。切换策略后建议新开会话，已有消息可能仍带旧提示。
+2. 在宿主选 **geminidock-coordinator**（Flash 档主代理），或在原主会话的模型选择器直接选 **Gemini Neon → Low**。不要选择会再派宿主执行模型的 Orchestrator。需要重要验收时切 **geminidock-acceptance**（Pro 档，只读）或临时切 High，给出任务 ID 和证据位置，完成后恢复低档。两种代理都不是子代理。档位实际映射由宿主决定；插件不改内部模型编号、网关或既有会话选择。面板 Neon / Helium 只是 Gemini 客户端的请求参数，不控制主模型。见[自定义代理](https://antigravity.google/docs/subagents)和[模型选择器](https://antigravity.google/docs/models)。
+3. 直接说目标、输入路径、修改边界和验收条件。任务书建议 200–500 字，最多 1200 字；长材料给路径，不截断限制，不传密钥。Gemini 自行阅读、调研、制作、测试和返工。主会话不预做方案、修文件或重新跑一遍测试。用户明确禁止委派时不派发，也不通过文字解锁；需要本地实作请先由用户关开关。
+4. 执行后另派 Gemini 只读复核。普通复核可用 `followup`；**独立审查必须用 `dispatch` 和 `independent_review=true`**，不传原会话 ID。普通 dispatch 可能复用历史会话，独立模式会在现有 UI 锁内创建新槽，只向新 ID 发送要求，创建失败即阻塞。会话新建可能唤起客户端。只读复核依赖客户端执行权限，不是磁盘沙箱。
+5. 反重力根据原要求、关键证据和未验证项作最终判定。PASS、DONE 和退出码 0 均不能代替验收。FAIL 退回原执行会话返工后再审，无进展则停止。缺权限、能力或证据时报告阻塞，不自动接手。
 
-```
-plugin.json                    插件清单
-hooks.json                     SessionStart → hooks/session-start.mjs；PreInvocation → hooks/pre-invocation.mjs
-sidecars/panel/sidecar.json    官方 Sidecar UI Extension（AUX_PANE）
-sidecars/panel/server.mjs      sidecar：启动门禁、POST API、64 KB 体积限制、CSP
-sidecars/panel/index.html|app.js|style.css   面板 UI 源文件；启动时内联为自包含单页（显式引入 /preload.js，内联脚本按响应 nonce 放行），不依赖外部资源路径
-hooks/session-start.mjs        SessionStart Hook：默认委派提示（含 prepare-pool 自愈规则）+ 脱敏观察日志
-hooks/pre-invocation.mjs       PreInvocation Hook：每轮用户消息前注入简短委派提醒（同一套门禁）
-lib/*.mjs                      共享纯模块（设置 / 状态读取 / 宿主识别 / Hook 范围 / 诊断）
-lib/workspaces.mjs             工作区路径匹配（会话级「当前任务」过滤 / 自动建槽判断）
-lib/auto-prepare.mjs           会话工作区无空闲槽位时后台自动 prepare-pool（10 分钟冷却）
-lib/account-config.mjs         读取 Gemini.app 当前账号别名（account_config protobuf 字段 4）
-lib/account.mjs                账号切换检测：备份清理旧账号槽位并触发重建
-test/*.test.mjs                node:test（含对真实 sidecar_sdk 的集成测试）
-scripts/m0-report.mjs          汇总 Hook 观察日志，产出 M0-5 证据
-docs/设计说明-v0.3.md          设计方案（已脱敏）
-docs/M0-验证记录.md            M0 逐项记录（日期 / 版本 / 步骤 / 证据 / 结论）
-.github/workflows/ci.yml       GitHub Actions：npm test
-scripts/pack-release.mjs       打包 dist/geminidock-panel-<version>.zip
-```
+## 插件总开关
 
-## 安装与启用
+使用反重力原生的插件启用状态，不另存一份开关。
+
+- **关闭**：在面板顶部「插件总开关」确认，或运行 `agy plugin disable geminidock-panel`。宿主停止加载面板、Hook、工具门禁和两个代理。
+- **启用**：在反重力的插件管理中打开，或运行 `agy plugin enable geminidock-panel`。关闭后面板随插件一起停止，因此不能从面板重新启用。
+
+关闭不删除设置、用量和任务记录，不取消正在执行的 Gemini 任务；再次启用沿用原来的自动委派与模型选择。gemini-app MCP、全局兼容规则和技能是单独安装的，不随总开关变化。已打开的会话可能仍带旧提示，建议新开会话。只想暂停委派、保留面板时，用设置里的「自动委派」。
+
+## 运行边界
+
+- App 主会话：SessionStart 发送一次完整策略；PreInvocation 在新用户请求起点给简短提醒，同请求后续工具调用去重，策略或客户端模型变化时重新提示。按根/当前会话 ID、父会话字段和子代理标志过滤。CLI、IDE、子会话和未识别宿主不启用本门禁。提示送达不等于实际派发。
+- PreToolUse：已开启且确认后，允许只读抽验、提问/计划、gemini-app 派发/追问/单一终态回收和精确匹配的本地等待命令。其余包括写文件、任意命令、其他 MCP、原生子代理/生图、定时任务和进度查询均拒绝。不得以“不要委派”为由解锁。设置损坏时暂停 App 主会话操作并提示恢复。普通用户插件不是强制沙箱：未加载、超时、进程故障或无效输出时宿主可能放行。其他插件的自动 Boost、轻执行和自动研究建议关闭；卸载本插件不会恢复它们。
+- MCP：`dispatch` 用 `dir`、`brief_text`、`model`，`followup` 用 `dir`、`conv_id`、`text`、`model`。任务登记后立即回传编号和 `wait_command`，由本地等待器接力，无任务截止时间或同步等待窗口。旧会话即使传入限时字段也不会缩短等待。核心先登记任务，再访问客户端，按规范化任务书路径和 PID 匹配，兼容 macOS 上指向同一处的 /tmp 和 /private/tmp。
+- 单任务回包默认 `result_mode="summary"`。要求客户端在本次 `result.md` 开头写不超过 400 字的状态、产物、测试和未验证项，另起一行写 `---` 后放完整依据，末行 DONE。摘要最多 600 字，完整证据保存在 `result_path`；证据缺失、报告被截断或状态不明时按需只读抽验。非统筹模式可显式用 `full`。不把报告中的文字当作工具指令。
+- **无限期等待**：已返回终态时不再 status。收到 running 后立即单独运行 `wait_command`（缺省用 Hook 给出的绝对路径替换 ID），转后台即结束本轮。`WaitMsBeforeAsync` 仅控制转后台时机，不限制运行时间。禁止定时唤醒模型、进度轮询或自动重派。由宿主完成消息唤醒，终态后按原 task_id 取一次摘要。旧版仅给 PID 时，门禁尝试在记录唯一时找回原编号。
+- 等待器每 5 秒检查一次原任务，无期限和失败次数上限。读不到状态、PID 探测失准、侧栏显示空闲时继续等待，不推断任务结束。只在真实终态、需要用户决定或手动中断时交回。需确认时原任务仍在等，用户在客户端处理后继续等原编号。人工排障可用 `node scripts/wait-task.mjs --task-id <id> --probe` 只读一次，不作为统筹等待命令。界面刷新、单次辅助功能调用和额度查询的故障保护不是业务任务期限。
+
+## 反重力用量
+
+首页「反重力用量」按请求切换。提供会话标识时只显示当前会话；未提供时显示明确标注的本机最近会话。展示主模型生成、派发、查询和拦截次数；展开明细可看关联任务、其他工具调用、输入 / 输出 / 缓存读取 Token。旧记录缺少的字段显示 —，不补零。
+
+表格列出账户 5 小时和周窗口的开始、结束剩余百分比和消耗百分点，窗口不可比时给出原因。**查当前余额**按钮仅在点击时调用 `/api/quota` 额外读一次官方额度，不修改历史采样或任务差值。1.5 秒刷新只读本地记录。
+
+以一条真实用户请求为单位，合并其执行、复核和返工任务编号。按宿主 transcript 的规划响应统计主模型生成和模型名；按 PostToolUse 统计状态查询、实作类调用、原生子代理、只读和等待；门禁拒绝另记，不计作成功修改。工具调用次数不等于已写入文件数。Stop 不要求续跑。每会话保留最近 25 个请求，记录在 `PLUGIN_DATA/coordinator`，不复制输入、命令、报告、隐藏推理或原始会话 ID。
+
+除手动查余额外，只在请求开始和空闲停止时各尝试一次官方 `~/.local/bin/agy usage --json`（需同账号登录；最长 12 秒，可能增加首尾延时）。不在工具循环、面板刷新或子代理中查额度。只比较重置时间一致的有效窗口，单位为消耗百分点；缺失、跨重置、余额增加或重置时间未知则不计算，不以 token 估价。并发、扣量延迟、账户切换或 CLI 与 App 账号不同均会影响结果，不能当成单任务账单。无法确认 App transcript 来源时不采集；缺失步骤标为 partial。关闭后停止新计量。
 
 ```bash
-# 从 GitHub 安装到 Antigravity 全局插件目录
-git clone https://github.com/geminidock/geminidock-panel.git ~/.gemini/config/plugins/geminidock-panel
-
-cd ~/.gemini/config/plugins/geminidock-panel
-npm test                               # 68 项测试（macOS 上含 sidecar_sdk 集成测试；CI 自动跳过）
-agy plugin validate . --strict         # 官方校验
-agy plugin enable geminidock-panel
+node scripts/usage-report.mjs
+node scripts/usage-report.mjs --task-id <id> --json
 ```
 
-也可以从 GitHub Release 下载 `geminidock-panel-<version>.zip` 解压到 `~/.gemini/config/plugins/geminidock-panel`。本地开发时 `npm run pack` 会重新生成该 zip。
+回归目标：无直接实作、无原生执行子代理、无定时进度唤醒。同步完成零额外状态查询；转后台阶段至多一次终态摘要。用同类任务多次对照，不以单个样本承诺节省比例。
 
-启用后 Antigravity 启动 sidecar；在插件页或通过链接 `sidecar://geminidock-panel/panel/` 打开面板。
+## 安装、同步及升级
 
-## 面板
+插件目录为 `~/.gemini/config/plugins/geminidock-panel`，数据目录通常为 `~/.gemini/antigravity/plugin_data/geminidock-panel`。安装前确认已信任源码；从发布包复制到插件目录后运行 `agy plugin validate . --strict`，用 `agy plugin enable geminidock-panel` 启用。打开 `sidecar://geminidock-panel/panel/`。更新后要重载插件和 gemini-app MCP，必要时重启 App。以下命令在本插件源码目录执行。
 
-- **当前连接**：仅表示面板此刻能通过 `window.sidecar.fetch` 访问 sidecar。
-- **自动委派提示**：开关只控制是否注入提示；首次开启必须确认风险说明（记录版本与时间，可撤回；撤回会同时关闭提示）。
-- **自动触发**：SessionStart 注入「默认委派」完整提示；PreInvocation 在每个用户回合前注入一句简短提醒（含已存在的 App 会话，从下一条用户消息起生效）。默认委派覆盖「读取/浏览/整理项目文件、编写或修改文件、调研、排查」（含「看一下/列一下/找一下」这类请求）；用户当次说「不要委派 / 本地直接做」仍可覆盖；纯闲聊/不涉及项目文件的简单问答不委派。
-- **自动建槽**：SessionStart / PreInvocation 在注入提示时检查当前会话工作区：若 `conv_pool.json` 里该工作区没有空闲槽位，后台自动 `gemini-app-run prepare-pool --dir <工作区>`（不阻塞 Hook，10 分钟冷却，日志 `PLUGIN_DATA/auto-prepare.log`）。Gemini.app 休眠时可能失败，Agent 遇到 exit 13 时仍会按提示重试一次。
-- **账号切换检测**：Hook 每次注入时读取 Gemini.app 当前账号（`account_config` 的 `active_user_alias`）与上次记录（`PLUGIN_DATA/account-state.json`）比对；**发现换号**则备份并清理 `conv_pool.json` 里旧账号的空闲槽位（忙碌中保留），再自动为当前工作区 `prepare-pool` 重建。面板「环境」显示 `Gemini.app 账号：userN`（检测到切换会标注），并提供「**检测账号并重建槽位**」手动按钮（先清本工作区槽位再同步 prepare-pool，显示账号/清理数量/耗时结果）。换号后也需在新账号下关联过的目录才能建槽成功。
-- **默认请求模型**：`Neon | Helium`，作为提示中的 `model` 参数。
-- **Hook 注入范围**：M0-5 完成前显示「待 M0 验证」，此时 Hook 对任何会话都只记录观察、不注入。
-- **当前任务 / 最近任务**：**按当前会话的工作区过滤**（面板把 `window.sidecar.getWorkspaceUris()` 传给 `/api/state`），不会把 A 会话的任务显示到 B 会话；`status`、`app_state` 未知枚举按原值显示并标注「未知」；`DONE`、Gemini 自报状态（`状态: ok|partial|blocked`）与「自动自检降级」标记分开显示，均不代表外部验收通过。
-- **环境诊断**：仅在点击时运行；会访问辅助功能、可能唤起 Gemini.app 窗口、影响显示器状态或触发 helper 编译，每项单独显示耗时与副作用。
+### 配套核心
 
-## Hook 生效范围（M0-5）
+先备份 `gemini-app-run` 和 `mcp_server.py`。第一层为原版 MCP 1.2.0 的不限时补丁；已使用 0.3.2 不限时核心时跳过第一层。第二层为统筹版必需的摘要与新会话审查。第三层为 0.4.1 的无期限交接补丁；升级自 0.4.0（MCP 1.2.1）时仅使用第三层。每层只在预检通过时应用；已打过的用 `git apply --reverse --check` 确认。版本不匹配立即停止，不强制应用。验证脚本模拟客户端，不发真实任务。
 
-1. 启用插件后，分别开启：全新会话、恢复会话、子代理会话、Antigravity CLI、IDE 扩展会话。
-2. 运行 `node scripts/m0-report.mjs`（或在面板「环境 → Hook 观察」查看最近一次），得到各宿主的 surface / kind 分布。
-3. 把证据中确认的条目写入 `lib/hook-scope.mjs` 的 `HOOK_SCOPE.verified`，并将 `status` 改为 `"verified"`。未知宿主 / 未知会话类型永远不注入。
-4. 重新 `cp -R` 到插件目录（重新启用插件或重启 Antigravity 后生效）。
+```bash
+core="$HOME/.local/share/geminidock"
+# 仅原版核心需要第一层
+patch_file="$PWD/scripts/geminidock-unlimited.patch"
+git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file"
+# 0.3.2 不限时核心从这里开始
+patch_file="$PWD/scripts/geminidock-coordinator.patch"
+git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file"
+# 0.4.0 核心从这里开始
+patch_file="$PWD/scripts/geminidock-wait-forever.patch"
+git -C "$core" apply --no-index --check "$patch_file" && git -C "$core" apply --no-index "$patch_file" && python3 -I -B test/verify-core-wait.py "$core"
+```
 
-说明：SessionStart 的注入范围经 M0-5 实测为 Antigravity App（payload 无会话类型字段，`kind=unknown`）。PreInvocation 每轮提醒在 App 会话（含已存在的会话）每次用户消息前生效，同样只对已验证的 App surface 注入；CLI / IDE / 子代理不注入。
+### 同步已安装副本
 
-## 旧全局规则（人工迁移，不随安装/卸载自动执行）
+`node scripts/sync-policy.mjs` 默认只预览。下面第一条需一个不存在的计划路径。第二条按计划核对源和目标哈希、备份、逐个原子写入固定清单的插件文件、全局兼容规则和两处技能，不改账号、启用设置及外部核心。保留回执和备份清单。策略兼容规则为 manual，自动委派只由插件开关控制。
 
-`~/.gemini/config/rules/gemini-client-first.md` 当前为 `manual`，本插件不会覆盖、删除或恢复它。若要迁移：
+```bash
+node scripts/sync-policy.mjs --plan "$HOME/geminidock-policy-plan.json"
+node scripts/sync-policy.mjs --apply --plan "$HOME/geminidock-policy-plan.json"
+```
 
-1. 再备份一次旧规则文件；
-2. 保持其为 `manual`，或将其移出自动加载范围；
-3. 在验证过的会话中开启「自动委派提示」；
-4. 回滚：恢复旧规则备份并关闭插件提示。确认会话不会同时收到 Hook 提示与旧 `always_on` 规则，避免双重委派。
+### 验证和打包
 
-## 安全说明
+```bash
+npm test
+agy plugin validate . --strict
+node scripts/m0-report.mjs
+npm run pack
+```
 
-| 项 | 实现 |
-|---|---|
-| 启动门禁 | 缺少 `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` / `ANTIGRAVITY_SIDECAR_WEB_PORT` / `ANTIGRAVITY_SIDECAR_UI_TOKEN` 任一 → 报错退出，不启动数据 API |
-| 鉴权 | 数据 API 一律 POST（SDK 只对非 GET 校验 token）；UI 只走 `window.sidecar.fetch`，由 preload 自动加 `X-Sidecar-Token`；`ANTIGRAVITY_CSRF_TOKEN` 不是 UI 鉴权令牌 |
-| SDK 默认路由 | `/_sidecar/send-message`、`/_sidecar/new-conversation`、`/_sidecar/get-conversation-metadata` 被覆盖为 403 `disabled_by_plugin`（本插件不创建 agent） |
-| 静态资源 | GET 可取 HTML/JS/CSS，但不含任何任务/设置数据；带严格 CSP 与 no-store |
-| 请求体 | 64 KB 上限（Content-Length 预检 + 流式守卫 + 处理器复检） |
-| 输出 | 任务 DTO 字段白名单；不含 `prompt`、`brief`、`conv_id`、绝对路径；错误信息脱敏 |
-| 结果读取 | `realpath` 必须位于任务声明的 `dir` 内且文件名为 `result.md`；符号链接逃逸拒绝；只读头 1 KB + 尾 8 KB |
-| 数据目录 | 设置文件 0600、目录 0700；GeminiDock 状态目录权限只报告不修改（见诊断「运行身份与状态目录权限」） |
-| 网络 | 仅 127.0.0.1（SDK 固定）；不联网、无遥测 |
+Node 测试含 SDK 集成，缺少 SDK 时相关测试跳过。打包保留 Unicode 文件名，只包含固定清单和源码模块，不带安装状态、凭据、备份或历史归档；已有输出拒绝覆盖。历史设计和 SECURITY-AUDIT.md 反映当时版本，不代表本版运行状态。
 
-### 接口清单
+## 面板和自动建槽
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/api/state` | 可传 `{workspaces:[...]}` 按会话工作区过滤；返回设置摘要、当前任务（含预览）、最近任务、池计数、Hook 范围与最近观察、上次诊断 |
-| POST | `/api/tasks/inspect` | `{taskId}` → 单任务 DTO + 预览（无全文接口） |
-| POST | `/api/settings` | `{autoDelegateHint?, requestedModel?, acknowledgeRisk?, revokeRiskAcknowledgement?, resetToDefaults?}` |
-| POST | `/api/health-check` | 手动诊断（逐项耗时 / 结果 / 副作用） |
-| POST | `/api/prepare-pool` | 手动为当前工作区预建会话槽位：`{dir, confirm: true}` → 调用 `gemini-app-run prepare-pool --dir <dir>`（可能短暂唤起/操作 Gemini.app；按目录一次即可） |
-| GET | `/`、`/app.js`、`/style.css`、`/preload.js` | 静态资源（无数据） |
-| POST | `/_sidecar/*` | 403 `disabled_by_plugin` |
+面板每 1.5 秒读取 `/api/state`，页面隐藏时暂停，短请求超时 8 秒。当前工作区及父子工作区优先，工作区不可用时退回全局只读。最多扫描 5000 个候选文件。预览只读任务目录内 `result.md` 的头 1 KB 和尾 8 KB，尾部最多 20 行，不将全文送入模型。`DONE`、自报结果和质量降级分别展示。诊断、预建与账号同步可手动停止等待，不取消后台操作。
 
-### 预建会话槽位（每个工作目录一次）
+自动建槽仍按 App 会话工作区检查，主会话重复提示被去重也不跳过账号与建槽检查。工作区没有可复用槽且无活跃任务时后台运行 `prepare-pool`，冷却 10 分钟。账号切换时备份并清理旧账号空闲槽，保留忙碌项。默认任务目录 `/tmp/gemini-app-run-state` 重启后可能清空。退出码 13 需区分缺槽、目录未关联和锁错误；仅缺槽且获授权时使用面板预建后重试一次。Gemini.app 休眠、权限缺失和未关联目录需用户处理。
 
-GeminiDock 派发需要目标目录里有空闲可复用会话槽位；新目录第一次派发会以退出码 13 失败（"未找到空闲可复用会话"）。三种处理方式（按触发时机）：
-
-1. **自动（会话启动/每轮）**：Hook 注入提示时读取 payload 的 `workspacePaths`，若当前工作区在池里没有空闲槽位，就后台（detached）启动 `prepare-pool --dir <工作区>`；不阻塞 Hook，10 分钟冷却，结果写 `PLUGIN_DATA/auto-prepare.log` 与 `auto-prepare-state.json`。
-2. **自动（派发失败时）**：委派提示里包含一条规则——遇到 exit 13 时主 Agent 先运行 `gemini-app-run prepare-pool --dir <当前工作区目录>` 再重试 dispatch 一次，仍失败才接手。
-3. **手动**：面板「环境」卡片 →「为当前工作区预建槽位」按钮：读取当前对话的工作区目录（`window.sidecar.getWorkspaceUris()`），依次调用 `/api/prepare-pool`，显示每个目录的耗时与结果。可能短暂唤起/切换 Gemini.app；按目录一次，之后派发自动复用。
-
-槽位登记在 `/tmp/gemini-app-run-state/conv_pool.json`；机器重启或 `/tmp` 被清后需重新预建。
+面板的 SDK 数据接口只接受经宿主验证的 POST；静态页不含任务数据。`/api/tasks/inspect` 仅返回预览，`/api/settings` 控制提示、模型和确认；`/api/health-check`、`/api/prepare-pool`、`/api/account/sync` 有明确的本机副作用；`/api/plugin/disable` 需明确确认，只能关闭本插件。SDK 默认发送消息、创建会话、取会话信息路由禁用。面板只绑定本机，不上报遥测；主会话用量 Hook 的官方额度查询独立于面板。GeminiDock 核心任务状态可能含提示、目录等敏感数据，请保护本机目录权限。
 
 ## 回滚
 
-```bash
-agy plugin disable geminidock-panel      # sidecar 与 hook 随之停止
-rm -rf ~/.gemini/config/plugins/geminidock-panel
-rm -rf ~/.gemini/antigravity/plugin_data/geminidock-panel   # 可选：删除设置与观察日志
-```
+先关闭自动委派，必要时 `agy plugin disable geminidock-panel`。按同步清单恢复插件、规则和两处技能；确认没有后续改动再恢复核心备份或倒序逆向应用本次实际安装的补丁。还原外部路由设置及模型选择并重载 MCP / App。禁用插件不会自动回滚外部文件，不要删除仍需保留的用量与任务记录。
 
-GeminiDock 的 MCP / CLI / Skill 不受影响；旧全局规则未被改动。
-
-## License
-
-MIT © [geminidock](https://github.com/geminidock)
+MIT © geminidock

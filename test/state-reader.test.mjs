@@ -13,6 +13,32 @@ import {
   sanitizeErrorText
 } from "../lib/state-reader.mjs";
 import { isSafeTaskId, taskIdFromFileName } from "../lib/paths.mjs";
+import { normalizeWorkspacePaths } from "../lib/workspaces.mjs";
+
+test("task caches evict old entries and inspect can retrieve a task outside the newest 500", async (t) => {
+  const tasks = Array.from({ length: 520 }, (_, i) => ({ id: `20261229-${100000 + i}`, mtime: 1798510000 + i }));
+  const fx = await makeStateDir({ tasks });
+  t.after(() => fx.cleanup());
+  const reader = createSnapshotReader({ stateDir: fx.stateDir });
+  assert.equal((await reader.readRecentTasks({ limit: 520 })).tasks.length, 520);
+  assert.ok(reader.stats.jsonCacheEvictions >= 8);
+  assert.equal((await reader.inspectTask(tasks[0].id)).found, true, "old task is still discoverable");
+  const before = reader.stats.jsonReads;
+  assert.equal((await reader.inspectTask(tasks.at(-1).id)).found, true);
+  assert.equal(reader.stats.jsonReads, before + 1, "earliest cached entry must have been evicted");
+});
+
+test("task cache also evicts on its source-byte budget", async (t) => {
+  const tasks = Array.from({ length: 40 }, (_, i) => ({ id: `20261229-${100000 + i}`, prompt: "x".repeat(240000), mtime: 1798510000 + i }));
+  const fx = await makeStateDir({ tasks });
+  t.after(() => fx.cleanup());
+  const reader = createSnapshotReader({ stateDir: fx.stateDir });
+  assert.equal((await reader.readRecentTasks({ limit: 40 })).tasks.length, 40);
+  assert.ok(reader.stats.jsonCacheEvictions > 0, "source documents over 8 MiB must be evicted even below 512 entries");
+  const before = reader.stats.jsonReads;
+  assert.equal((await reader.inspectTask(tasks.at(-1).id)).found, true);
+  assert.equal(reader.stats.jsonReads, before + 1);
+});
 
 test("task id validation and file-name parsing", () => {
   assert.equal(isSafeTaskId("20261229-112028"), true);
@@ -37,6 +63,8 @@ test("error sanitisation strips absolute paths and caps length", () => {
   assert.ok(s.includes("<路径>"));
   assert.ok(s.length <= 160);
   assert.equal(sanitizeErrorText(""), null);
+  assert.equal(sanitizeErrorText("文件：/用户/项目「/临时/目录」"), "文件：<路径>「<路径>」");
+  assert.equal(sanitizeErrorText("槽位 1/1 https://example.invalid/a"), "槽位 1/1 https://example.invalid/a");
 });
 
 test("result facts: self-reported outcome, DONE marker and downgrade flag are independent", () => {
@@ -114,7 +142,8 @@ test("display-state mapping follows the evidence table", async () => {
       { id: "20261229-000005", status: "running", app_state: "stopped_retrying", result: null },
       { id: "20261229-000006", status: "done", app_state: "done", result: "状态: partial\n[自动自检降级] x\nDONE\n" },
       { id: "20261229-000007", status: "failed", app_state: "failed", error: "缺少权限 /Users/demo/x", result: null },
-      { id: "20261229-000008", status: "weird", app_state: "odd", result: null }
+      { id: "20261229-000008", status: "exited", app_state: "lost", result: null },
+      { id: "20261229-000009", status: "weird", app_state: "odd", result: null }
     ]
   });
   try {
@@ -132,10 +161,12 @@ test("display-state mapping follows the evidence table", async () => {
     assert.equal(byId["20261229-000006"].qualityDowngraded, true);
     assert.equal(byId["20261229-000007"].displayState, "failed");
     assert.ok(!byId["20261229-000007"].errorSummary.includes("/Users/demo"));
-    assert.equal(byId["20261229-000008"].displayState, "unknown");
-    assert.equal(byId["20261229-000008"].statusKnown, false);
-    assert.equal(byId["20261229-000008"].statusRaw, "weird");
-    assert.equal(byId["20261229-000008"].appStateKnown, false);
+    assert.equal(byId["20261229-000008"].displayState, "exited");
+    assert.equal(byId["20261229-000008"].statusKnown, true);
+    assert.equal(byId["20261229-000009"].displayState, "unknown");
+    assert.equal(byId["20261229-000009"].statusKnown, false);
+    assert.equal(byId["20261229-000009"].statusRaw, "weird");
+    assert.equal(byId["20261229-000009"].appStateKnown, false);
 
     const dead = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => false });
     const res2 = await dead.readRecentTasks({ limit: 20 });
@@ -280,6 +311,24 @@ test("workspaceIdleSlots counts only idle slots of the task's own workspace; tas
   }
 });
 
+test("readRecentTasks reuses a single reusable-pool snapshot for multiple DTOs", async () => {
+  const fx = await makeStateDir({
+    tasks: Array.from({ length: 8 }, (_, i) => ({ id: `20261229-${String(i + 1).padStart(6, "0")}`, result: "状态: ok\nDONE\n" }))
+  });
+  try {
+    await fs.writeFile(path.join(fx.stateDir, "conv_pool.json"), JSON.stringify({
+      conversations: { reusable: { status: "idle", busy_pid: 0, mount_dir: fx.projectDir } }
+    }));
+    const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
+    const result = await reader.readRecentTasks({ limit: 8 });
+    assert.equal(result.tasks.length, 8);
+    assert.ok(result.tasks.every((task) => task.workspaceIdleSlots === 1));
+    assert.equal(reader.stats.jsonReads, 9, "each task plus the pool snapshot is read once");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
 test("readRecentTasks scopes to the given workspaces; unscoped stays global", async () => {
   const fx = await makeStateDir({
     tasks: [
@@ -316,12 +365,60 @@ test("readRecentTasks scopes to the given workspaces; unscoped stays global", as
   }
 });
 
+test("readRecentTasks finds matching workspace tasks beyond the global newest-50 cap", async () => {
+  const fx = await makeStateDir({
+    tasks: [
+      { id: "20261228-000001", result: "状态: ok\nDONE\n" },
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `20261229-${String(i + 1).padStart(6, "0")}`,
+        result: "状态: ok\nDONE\n",
+        dir: "/unrelated-placeholder"
+      }))
+    ]
+  });
+  try {
+    const targetPath = fx.paths["20261228-000001"].file;
+    const target = JSON.parse(await fs.readFile(targetPath, "utf8"));
+    target.dir = fx.projectDir;
+    target.result_path = fx.paths["20261228-000001"].resultPath;
+    await fs.writeFile(targetPath, JSON.stringify(target));
+
+    for (const id of Object.keys(fx.paths).filter((key) => key !== "20261228-000001")) {
+      const taskPath = fx.paths[id].file;
+      const raw = JSON.parse(await fs.readFile(taskPath, "utf8"));
+      raw.dir = path.join(fx.root, "outside-project", id);
+      raw.result_path = path.join(raw.dir, ".gemini-task", id, "result.md");
+      await fs.writeFile(taskPath, JSON.stringify(raw));
+      await fs.utimes(taskPath, 1_800_000_000, 1_800_000_000);
+    }
+    await fs.utimes(targetPath, 1_700_000_000, 1_700_000_000);
+
+    const reader = createSnapshotReader({ stateDir: fx.stateDir, isPidAlive: () => null });
+    const result = await reader.readRecentTasks({ limit: 10, workspaces: [fx.projectDir] });
+    assert.deepEqual(result.tasks.map((task) => task.taskId), ["20261228-000001"]);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test("workspace URI normalization rejects remote authorities, malformed escapes and NULs", () => {
+  const normalized = normalizeWorkspacePaths([
+    "file:///tmp/valid%20project",
+    "file://remote-host/tmp/project",
+    "file:///tmp/bad%ZZ",
+    `/tmp/with\0nul`
+  ]);
+  assert.deepEqual(normalized, ["/tmp/valid project"]);
+});
+
 test("workspace matching treats a workspace parent/child as the same project", async () => {
   const { pathMatchesWorkspace } = await import("../lib/workspaces.mjs");
   assert.equal(pathMatchesWorkspace("/a/b/proj/sub", "/a/b/proj"), true);
   assert.equal(pathMatchesWorkspace("/a/b/proj", "/a/b/proj/sub"), true);
   assert.equal(pathMatchesWorkspace("/a/b/other", "/a/b/proj"), false);
   assert.equal(pathMatchesWorkspace("/a/b/proj2", "/a/b/proj"), false, "prefix must be a path boundary");
+  assert.equal(pathMatchesWorkspace("/a/b/..cache", "/a/b"), true, "a child path component beginning with two dots remains a child");
+  assert.equal(pathMatchesWorkspace("/a/b", "/a/b/..cache"), true, "workspace parent/child matching remains intentionally symmetric");
   assert.equal(pathMatchesWorkspace("/x", "/"), true);
 });
 

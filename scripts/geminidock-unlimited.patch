@@ -1,0 +1,297 @@
+--- a/gemini-app-run
++++ b/gemini-app-run
+@@ -24,6 +24,7 @@
+ import fcntl
+ import itertools
+ import json
++import math
+ import os
+ import platform
+ import re
+@@ -67,8 +68,8 @@
+ 
+ # 默认推荐父目录（可通过 GEMINI_APP_RUN_PARENT_ROOTS 覆盖）
+ DEFAULT_PARENT_ROOTS = _default_parent_roots()
+-# 依据: 继承原默认等待上限; 实测: 常规任务 0.5-15 分钟完成; 未验证: 超大任务由调用方传 --timeout 覆盖
+-DEFAULT_TIMEOUT_MIN = 15.0
++# 0 表示等待到任务终态或人工取消。只对显式的正数时限启用延期与超时处理。
++DEFAULT_TIMEOUT_MIN = 0.0
+ # 依据: 平衡结果落盘响应延迟与磁盘轮询开销; 实测: 2s 轮询 CPU 占用可忽略; 未验证: 15 并发下 2s 轮询无瓶颈
+ DEFAULT_POLL_SEC = 2.0
+ # 依据: 防止极小 --poll 参数引发忙等空转; 实测: 0.5s 足够快; 未验证: 无
+@@ -151,7 +152,7 @@
+ EXIT_CODE_CONTINUE_EXHAUSTED = 16
+ # 依据: 紧接续跑耗尽退出码 16，独立标识对话停在「需要注意」(等人确认)超时的失败退出码
+ EXIT_CODE_NEEDS_ATTENTION = 17
+-# 依据: 任务书约定对话停在「需要注意」(等人确认)连续满 5 分钟(300 秒)自动失败交回，不再当成进行中干等 60 分钟超时
++# 仅显式限时模式下对等人确认的任务使用此阈值。
+ NEEDS_ATTENTION_FAIL_SEC = 300.0
+ # 依据: 允许单元测试通过环境变量调低需要注意失败阈值，防止 0 或负数误触发
+ MIN_NEEDS_ATTENTION_FAIL_SEC = 0.2
+@@ -189,7 +190,7 @@
+ HELPER_CONV_STATUS_TIMEOUT_SEC = 60.0
+ # 依据: 允许单元测试调低单次 helper 调用超时阈值，防止 0 或负数误触发
+ MIN_HELPER_CALL_TIMEOUT_SEC = 0.2
+-# 派发阶段整体上限 8 分钟(480 秒)，超时仍未拿到 conv_id 即放锁退 13
++# 显式限时模式的派发预算。单次 helper 超时始终独立，避免卡住 UI 锁。
+ DISPATCH_TIMEOUT_SEC = 480.0
+ # 依据: 允许单元测试调低派发阶段整体超时阈值，防止 0 或负数误触发
+ MIN_DISPATCH_TIMEOUT_SEC = 0.2
+@@ -376,14 +377,14 @@
+     return HELPER_CONV_STATUS_TIMEOUT_SEC
+ 
+ 
+-def get_dispatch_timeout_sec() -> float:
++def get_dispatch_timeout_sec(*, unlimited: bool = False) -> float:
+     raw = os.environ.get("GEMINI_APP_RUN_DISPATCH_TIMEOUT_SEC", "").strip()
+     if raw:
+         try:
+             return max(MIN_DISPATCH_TIMEOUT_SEC, float(raw))
+         except ValueError:
+             pass
+-    return DISPATCH_TIMEOUT_SEC
++    return math.inf if unlimited else DISPATCH_TIMEOUT_SEC
+ 
+ 
+ def get_max_idle_convs_per_mount() -> int:
+@@ -2358,9 +2359,11 @@
+             elapsed = fmt_duration(now - float(st.get("dispatched_at", st.get("started_ts", now))))
+             res_path = Path(st.get("result_path", ""))
+             done_flag, detail = check_result_done(res_path) if st.get("result_path") else (False, "")
++            limit = st.get("timeout_min")
++            limit_label = "不限时" if limit == 0 else f"{limit}分钟"
+             print(
+                 f"  - [{st.get('task_id')}] PID={st.get('pid')} 状态={st.get('status')} "
+-                f"已跑={elapsed} 超时={st.get('timeout_min')}分钟"
++                f"已跑={elapsed} 时限={limit_label}"
+             )
+             print(f"    目录: {st.get('dir')} (挂载={st.get('mount_dir') or st.get('dir')})")
+             print(f"    结果: {st.get('result_path')} ({'已完成' if done_flag else detail})")
+@@ -2394,9 +2397,10 @@
+         eprint(f"错误：任务书文件不存在：{brief_src}")
+         return 2
+ 
+-    if args.timeout <= 0:
+-        eprint("错误：--timeout 必须大于 0（单位：分钟）")
++    if args.timeout < 0 or not math.isfinite(args.timeout * 60.0 * MAX_TIMEOUT_MULTIPLIER):
++        eprint("错误：--timeout 必须是非负有限分钟数，0 表示不限时")
+         return 2
++    unlimited = args.timeout == 0
+ 
+     allow_open_panel = bool(
+         args.allow_open_panel or os.environ.get("GEMINI_APP_RUN_ALLOW_OPEN_PANEL") == "1"
+@@ -2407,7 +2411,7 @@
+ 
+     # 先只读解析最深已连接父目录（不碰 Gemini UI、不抢前台）
+     queued_ts = time.time()
+-    dispatch_timeout_sec = get_dispatch_timeout_sec()
++    dispatch_timeout_sec = get_dispatch_timeout_sec(unlimited=unlimited)
+     dispatch_deadline_ts = queued_ts + dispatch_timeout_sec
+     res_code, res_mount = run_helper_json(
+         ["resolve-mount", "--dir", str(project_dir)],
+@@ -2619,7 +2623,7 @@
+                         else:
+                             if c_resp.get("timeout"):
+                                 code = 13
+-                                err_f = c_resp.get("error") or f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"
++                                err_f = c_resp.get("error") or "追问发送没有及时返回，请先核对原会话，避免重复发送"
+                             elif c_resp.get("needs_attention"):
+                                 code = EXIT_CODE_NEEDS_ATTENTION
+                                 err_f = f"原会话 {target_conv_id} 处于「需要注意」(等人确认)，无法追问，请改用新派"
+@@ -2641,6 +2645,7 @@
+     else:
+         pool_busy_retries = 0
+         max_pool_busy_retries = get_max_pool_busy_retries()
++        wait_for_slot = unlimited and not os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", "").strip()
+         pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
+         gemini_was_running = bool(get_gemini_app_pids())
+         while True:
+@@ -2842,11 +2847,11 @@
+                     f"改开新对话重派（第 {redispatch_count}/{MAX_REDISPATCH_NEW_CONV} 次）。"
+                 )
+                 continue
+-            if code == 13 and resp.get("pool_all_busy") and time.time() < dispatch_deadline_ts:
++            if code == 13 and resp.get("pool_all_busy") and not is_maybe_sent(resp) and time.time() < dispatch_deadline_ts:
+                 if get_gemini_app_pids():
+                     gemini_was_running = True
+                 pool_busy_retries += 1
+-                if pool_busy_retries > max_pool_busy_retries:
++                if not wait_for_slot and pool_busy_retries > max_pool_busy_retries:
+                     resp = {
+                         "ok": False,
+                         "code": 13,
+@@ -2858,9 +2863,12 @@
+                         ),
+                     }
+                     break
++                # 只在确认槽位全忙、请求未发送时继续排队，逐步降低扫描频率。
++                if wait_for_slot:
++                    pool_busy_wait_sec = max(pool_busy_wait_sec, min(60.0, pool_busy_retries * 10.0))
+                 wait_sec = min(pool_busy_wait_sec, max(0.0, dispatch_deadline_ts - time.time()))
+                 eprint(
+-                    f"[gemini-app-run] 复用槽位全忙（第 {pool_busy_retries}/{max_pool_busy_retries} 次），"
++                    f"[gemini-app-run] 复用槽位全忙（第 {pool_busy_retries} 次），"
+                     f"{wait_sec:.1f}s 后重试..."
+                 )
+                 wait_until = time.monotonic() + wait_sec
+@@ -2908,8 +2916,9 @@
+     queue_wait_sec_val = round(max(0.0, dispatch_enter_ts - queued_ts), 2)
+     dispatch_sec_val = round(max(0.0, started_ts - dispatch_enter_ts), 2)
+     queue_sec_val = round(max(0.0, started_ts - queued_ts), 2)
+-    deadline_ts = started_ts + base_timeout_sec
+-    max_deadline_ts = started_ts + base_timeout_sec * MAX_TIMEOUT_MULTIPLIER
++    # JSON 中用 null 表示没有执行截止时间，不写入非标准的 Infinity。
++    deadline_ts = None if unlimited else started_ts + base_timeout_sec
++    max_deadline_ts = None if unlimited else started_ts + base_timeout_sec * MAX_TIMEOUT_MULTIPLIER
+     state.update(dispatched_at=started_ts, started_ts=started_ts, deadline_ts=deadline_ts,
+                  started_at=datetime.datetime.now().isoformat(timespec="seconds"),
+                  queue_seconds=queue_sec_val, queue_wait_seconds=queue_wait_sec_val,
+@@ -2944,6 +2953,7 @@
+         state["restore_sec"] = restore_sec
+     save_state(state_file, state)
+ 
++    limit_label = "不限时" if unlimited else f"超时 {args.timeout} 分钟"
+     skip_note = "，已后台跳过备份上限提示" if backup_skipped else ""
+     conv_note = f"，会话={leased_conv_id}" if leased_conv_id else ""
+     restore_note = ""
+@@ -2953,7 +2963,7 @@
+         restore_note = f"，桌面恢复={desktop_restored}(原态={gemini_prev_state or 'unknown'},步骤={steps_str},耗时={rsec_str})"
+     eprint(
+         f"[gemini-app-run] 任务 {task_id} 已后台派发（模式={dispatch_mode}，目录挂载={folder_mode} -> {actual_mount}"
+-        f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（超时 {args.timeout} 分钟）..."
++        f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（{limit_label}）..."
+     )
+ 
+     backup_check_sec = get_backup_check_interval_sec()
+@@ -3078,7 +3088,7 @@
+                         eprint(f"[gemini-app-run] 警告：任务 {task_id} 中途插话失败：{err_s}")
+ 
+             now = time.time()
+-            if now >= deadline_ts:
++            if deadline_ts is not None and now >= deadline_ts:
+                 cur_alive_mtime = 0.0
+                 if alive_path.is_file():
+                     try:
+@@ -3181,7 +3191,9 @@
+                         conv_not_found_since = now
+                     no_found_sec = now - conv_not_found_since
+                     idle_dir_sec = now - latest_file_activity
+-                    if no_found_sec >= conv_lost_threshold_sec and idle_dir_sec >= conv_lost_threshold_sec:
++                    # 暂时看不到侧栏并不证明任务已结束。保留对客户端明确退出的检测。
++                    if ((not unlimited or chk_data.get("gemini_running") is False)
++                            and no_found_sec >= conv_lost_threshold_sec and idle_dir_sec >= conv_lost_threshold_sec):
+                         state["app_state"] = "lost"
+                         state["app_state_lost_at"] = checked_iso
+                         state["status"] = "failed"
+@@ -3220,15 +3232,13 @@
+                         if needs_attention_since is None:
+                             needs_attention_since = now
+                             state["needs_attention_since"] = checked_iso
+-                            eprint(
+-                                f"[gemini-app-run] 警告：任务 {task_id} 会话 {active_conv_id} 处于「需要注意」(等人确认)，"
+-                                f"不写 .alive 心跳，满 {fmt_duration(needs_attention_fail_sec)} 仍未完成将按失败交回。"
+-                            )
++                            action = "继续等待人工确认" if unlimited else f"满 {fmt_duration(needs_attention_fail_sec)} 仍未完成将按失败交回"
++                            eprint(f"[gemini-app-run] 任务 {task_id} 会话 {active_conv_id} 需要注意，{action}。")
+                         done_now, _ = check_result_done(result_path)
+                         if done_now:
+                             save_state(state_file, state)
+                             continue
+-                        if now - needs_attention_since >= needs_attention_fail_sec:
++                        if not unlimited and now - needs_attention_since >= needs_attention_fail_sec:
+                             lease_last_done = False
+                             lease_last_outcome = "needs_attention"
+                             state["stop_verified"] = stop_active_conversation(active_conv_id)
+@@ -3463,7 +3473,7 @@
+                             eprint(f"  期望结果路径：{result_path}")
+                             return EXIT_CODE_CONTINUE_EXHAUSTED
+ 
+-            sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
++            sleep_for = poll_sec if unlimited else min(poll_sec, max(0.2, deadline_ts - now))
+             time.sleep(sleep_for)
+     finally:
+         release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+@@ -3492,7 +3502,7 @@
+     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
+     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
+     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
+-    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
++    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="任务时限（分钟），默认 0 表示无限期等待 DONE 或手动取消")
+     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
+     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
+     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
+--- a/mcp_server.py
++++ b/mcp_server.py
+@@ -5,6 +5,7 @@
+ 
+ import concurrent.futures
+ import json
++import math
+ import os
+ import shutil
+ import subprocess
+@@ -33,6 +34,7 @@
+     "/sbin",
+ ]
+ 
++DEFAULT_TIMEOUT_MIN = 0.0  # 任务执行不限时。wait_seconds 只控制单次 MCP 响应。
+ DEFAULT_WAIT_SECONDS = 145.0
+ BACKGROUND_PROBE_SECONDS = 2.5
+ MAX_SYNC_WAIT_SECONDS = 165.0
+@@ -91,10 +93,11 @@
+             "properties": {
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                 "brief_text": {"type": "string", "description": "任务书正文内容"},
+-                "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
++                "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+                 "timeout_min": {
+                     "type": "number",
+-                    "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout，规避部分客户端将 timeout 按毫秒解释）",
++                    "minimum": 0,
++                    "description": "任务时限（分钟），优先于 timeout。0 或均省略时不限时，用户明确要求限时时才传正数。",
+                 },
+                 "model": {
+                     "type": "string",
+@@ -126,10 +129,11 @@
+                 "conv_id": {"type": "string", "description": "要追问的会话 ID"},
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                 "text": {"type": "string", "description": "追问内容"},
+-                "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
++                "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+                 "timeout_min": {
+                     "type": "number",
+-                    "description": "可选：显式指定分钟单位的后台总超时（优先于 timeout）",
++                    "minimum": 0,
++                    "description": "任务时限（分钟），优先于 timeout。0 或均省略时不限时，用户明确要求限时时才传正数。",
+                 },
+                 "model": {
+                     "type": "string",
+@@ -233,10 +237,12 @@
+     if raw is None or (isinstance(raw, str) and not raw.strip()):
+         raw = args.get("timeout")
+     if raw is None or (isinstance(raw, str) and not raw.strip()):
+-        return 15.0
++        return DEFAULT_TIMEOUT_MIN
++    if isinstance(raw, bool):
++        raise ValueError("timeout/timeout_min 必须是数字")
+     val = float(raw)
+-    if val <= 0:
+-        raise ValueError("timeout/timeout_min 必须大于 0")
++    if not math.isfinite(val) or val < 0:
++        raise ValueError("timeout/timeout_min 必须是非负有限分钟数，0 表示不限时")
+     return val
+ 
+ 
+@@ -342,11 +348,7 @@
+ 
+     if rc is None:
+         threading.Thread(target=_reap_detached_proc, args=(proc, out_path), daemon=True).start()
+-        reason = (
+-            "任务已转入后台执行，请勿重派；稍后调用 status(task_id=...) 或读取 result_path 验收。"
+-            if background
+-            else f"已等待 {effective_wait:.0f}s 任务仍在后台运行（已避免触发 3 分钟 MCP 超时），请勿重派；稍后调用 status(task_id=...) 查看进度。"
+-        )
++        reason = "任务仍在运行。保留原 task_id 等待终态，勿重派或频繁查询。终态后再调用 status 取结果。"
+         payload = _build_running_payload(proc.pid, task_meta, conv_id, log_path, reason)
+         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
+ 

@@ -14,6 +14,8 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { makeStateDir, largeResult } from "./helpers.mjs";
+import { createHandlers } from "../sidecars/panel/server.mjs";
+import { withProcessLock } from "../lib/process-lock.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = path.join(PLUGIN_ROOT, "sidecars", "panel", "server.mjs");
@@ -93,7 +95,7 @@ async function post(port, route, body, { token = TOKEN, headers = {} } = {}) {
 }
 
 /** Chunked upload without Content-Length: exercises the streaming body guard. */
-function postChunked(port, route, chunk, count) {
+function postChunked(port, route, chunk, count, { prefix = "", suffix = "" } = {}) {
   return new Promise((resolve) => {
     const req = http.request(
       { host: "127.0.0.1", port, path: route, method: "POST", headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked", "X-Sidecar-Token": TOKEN } },
@@ -104,8 +106,9 @@ function postChunked(port, route, chunk, count) {
       }
     );
     req.on("error", (e) => resolve({ error: e.code || "error" }));
+    if (prefix) req.write(prefix);
     for (let i = 0; i < count; i += 1) req.write(chunk);
-    req.end();
+    req.end(suffix);
   });
 }
 
@@ -191,6 +194,12 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       const s = r.json;
       assert.equal(s.connection, "ok");
       assert.equal(s.plugin.name, "geminidock-panel");
+      assert.equal(s.plugin.version, "0.5.0");
+      assert.equal(s.plugin.enabled, null, "no host config in the temp HOME");
+      assert.deepEqual(s.waitPolicy, { taskTimeoutSeconds: 0, longOperationTimeoutSeconds: 0, completion: "terminal-state", pollIntervalMs: 1500 });
+      assert.equal(s.delegation.enabled, false);
+      assert.equal(s.delegation.execution, "agent-dispatch");
+      assert.equal(s.scanLimited, false);
       assert.equal(s.currentTask.taskId, "20261229-112028");
       assert.equal(s.currentTask.displayState, "finished");
       assert.equal(s.currentTask.resultPreview, "状态: ok\n完成\nDONE");
@@ -218,6 +227,30 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       assert.equal(other.json.workspaceScoped, true);
       assert.equal(other.json.currentTask, null);
       assert.deepEqual(other.json.recentTasks, []);
+    });
+
+    await t.test("invalid JSON shapes and workspace inputs cannot become unscoped operations", async () => {
+      const originalPool = await fs.readFile(path.join(fx.stateDir, "conv_pool.json"), "utf8");
+      for (const body of ["[]", "  []", "null", "42", '"text"', "true", '{"__proto__":{"rebuild":true}}']) {
+        const result = await post(port, "/api/account/sync", body);
+        assert.equal(result.status, 400, body);
+      }
+      for (const workspaces of ["/tmp", null, [null], ["relative"], ["file://remote/tmp"], ["file:///tmp/%ZZ"], ["/tmp/\0x"], Array(21).fill("/tmp")]) {
+        for (const route of ["/api/state", "/api/account/sync"]) {
+          const result = await post(port, route, { workspaces });
+          assert.equal(result.status, 400, `${route} ${JSON.stringify(workspaces)}`);
+          assert.equal(result.json.error, "invalid_workspaces");
+        }
+      }
+      assert.equal((await post(port, "/api/account/sync", { rebuild: "true" })).json.error, "invalid_rebuild");
+      for (const count of [0, 4, -1, "1", 1.5, null]) {
+        const result = await post(port, "/api/prepare-pool", { dir: home, confirm: true, count });
+        assert.equal(result.status, 400);
+        assert.equal(result.json.error, "invalid_count");
+      }
+      assert.equal((await post(port, "/api/prepare-pool", { dir: `${home}\0x`, confirm: true })).json.error, "invalid_dir");
+      assert.equal(await fs.readFile(path.join(fx.stateDir, "conv_pool.json"), "utf8"), originalPool);
+      await assert.rejects(fs.stat(path.join(home, "plugin_data", "geminidock-panel", "account-state.json")), { code: "ENOENT" });
     });
 
     await t.test("inspect validates ids and returns 404 for unknown tasks", async () => {
@@ -253,8 +286,10 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
       const big = JSON.stringify({ pad: "x".repeat(70 * 1024) });
       const r = await post(port, "/api/state", big);
       assert.equal(r.status, 413);
-      const chunked = await postChunked(port, "/api/state", "y".repeat(16 * 1024), 6);
-      assert.ok(chunked.status === 413 || chunked.error, `expected 413 or socket error, got ${JSON.stringify(chunked)}`);
+      for (const chunk of ["y".repeat(16 * 1024), "汉".repeat(6000)]) {
+        const chunked = await postChunked(port, "/api/state", chunk, 6, { prefix: '{"pad":"', suffix: '"}' });
+        assert.ok(chunked.status === 413 || chunked.error, `expected 413 or socket error, got ${JSON.stringify(chunked)}`);
+      }
     });
 
     await t.test("malformed JSON is rejected without leaking paths", async () => {
@@ -292,6 +327,8 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
 
     await t.test("prepare-pool validates input and reports a missing CLI without running anything", async () => {
       assert.equal((await post(port, "/api/prepare-pool", { dir: "relative/dir" })).status, 400);
+      assert.equal((await post(port, "/api/prepare-pool", { dir: home, unexpected: true })).json.error, "unknown_field");
+      assert.equal((await post(port, "/api/account/sync", { rebuild: true })).json.error, "workspace_required");
       const noConfirm = await post(port, "/api/prepare-pool", { dir: home });
       assert.equal(noConfirm.status, 400);
       assert.equal(noConfirm.json.error, "confirm_required");
@@ -349,6 +386,49 @@ test("HTTP contract: auth, POST-only data, body limits, whitelisted DTO, setting
     await fx.cleanup();
     await fs.rm(home, { recursive: true, force: true });
   }
+});
+
+test("manual prepare yields while another plugin process is synchronizing the account", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-manual-lock-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const dataDir = path.join(home, "data");
+  let release;
+  let entered;
+  const ready = new Promise((resolve) => { entered = resolve; });
+  const held = withProcessLock(dataDir, "account-sync", async () => {
+    entered();
+    await new Promise((resolve) => { release = resolve; });
+  });
+  await ready;
+  try {
+    const handlers = createHandlers({ Response, dataDir, stateDir: path.join(home, "state"), home, reader: {} });
+    const result = await handlers["/api/prepare-pool"]({ dir: home, confirm: true });
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "sync_busy");
+    assert.equal(result.retry, true);
+  } finally {
+    release();
+    await held;
+  }
+});
+
+test("state API exposes a truncated task scan to clients", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-scan-api-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const handlers = createHandlers({
+    Response,
+    dataDir: path.join(home, "data"),
+    stateDir: path.join(home, "state"),
+    home,
+    reader: {
+      readRecentTasks: async () => ({ tasks: [], freshness: "current", workspaceScoped: true, scanLimited: true }),
+      readPool: async () => ({ freshness: "unknown" })
+    }
+  });
+  const result = await handlers["/api/state"]({ workspaces: [home] });
+  assert.equal(result.scanLimited, true);
+  assert.equal(result.workspaceScoped, true);
+  assert.deepEqual(result.recentTasks, []);
 });
 
 test("large result files are previewed from the tail through the API", { skip: SKIP_NO_SDK }, async () => {

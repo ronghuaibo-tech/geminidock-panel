@@ -1,0 +1,411 @@
+--- a/gemini-app-run
++++ b/gemini-app-run
+@@ -2415,15 +2415,8 @@
+ 
+     # 先只读解析最深已连接父目录（不碰 Gemini UI、不抢前台）
+     queued_ts = time.time()
+-    dispatch_timeout_sec = get_dispatch_timeout_sec(unlimited=unlimited)
++    dispatch_timeout_sec = math.inf if unlimited else get_dispatch_timeout_sec()
+     dispatch_deadline_ts = queued_ts + dispatch_timeout_sec
+-    res_code, res_mount = run_helper_json(
+-        ["resolve-mount", "--dir", str(project_dir)],
+-        timeout_sec=min(get_helper_call_timeout_sec(), dispatch_timeout_sec),
+-    )
+-    mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
+-    mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+-
+     try:
+         task_id, task_dir = create_task_dir(project_dir)
+         brief_dst = task_dir / "brief.md"
+@@ -2432,6 +2425,19 @@
+     except OSError as exc:
+         eprint(f"错误：创建任务目录或拷贝任务书失败：{exc}")
+         return 2
++
++    # Announce a stable ID before any Apple UI/mount operation. The MCP response
++    # hands this ID to the host's local waiter and never times the actual work.
++    state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
++    save_state(state_file, dict(task_id=task_id, pid=os.getpid(), status="queued", app_state="queued",
++                                dir=str(project_dir), brief_src=str(brief_src), result_path=str(result_path),
++                                timeout_min=args.timeout, deadline_ts=None, queued_at=queued_ts))
++    res_code, res_mount = run_helper_json(
++        ["resolve-mount", "--dir", str(project_dir)],
++        timeout_sec=min(get_helper_call_timeout_sec(), dispatch_timeout_sec),
++    )
++    mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
++    mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+ 
+     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
+     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+@@ -2452,7 +2458,6 @@
+         conv_title = format_conv_title(line_name, brief_src.stem, app_tag or task_id[-APP_TAG_LEN:])
+     rename_ok = False
+     rename_err = ""
+-    state_file = TASKS_DIR / f"{task_id}-{os.getpid()}.json"
+     state = {
+         "line": line_name,
+         "app_tag": app_tag,
+@@ -2664,7 +2669,7 @@
+     else:
+         pool_busy_retries = 0
+         max_pool_busy_retries = get_max_pool_busy_retries()
+-        wait_for_slot = unlimited and not os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", "").strip()
++        wait_for_slot = unlimited
+         pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
+         gemini_was_running = bool(get_gemini_app_pids())
+         while True:
+@@ -3210,8 +3215,8 @@
+                         conv_not_found_since = now
+                     no_found_sec = now - conv_not_found_since
+                     idle_dir_sec = now - latest_file_activity
+-                    # 暂时看不到侧栏并不证明任务已结束。保留对客户端明确退出的检测。
+-                    if ((not unlimited or chk_data.get("gemini_running") is False)
++                    # A missing sidebar, application pause or stale UI is not a task result.
++                    if (not unlimited
+                             and no_found_sec >= conv_lost_threshold_sec and idle_dir_sec >= conv_lost_threshold_sec):
+                         state["app_state"] = "lost"
+                         state["app_state_lost_at"] = checked_iso
+@@ -3291,6 +3296,12 @@
+                             state.pop("needs_attention_since", None)
+                         done_now, detail_now = check_result_done(result_path)
+                         if done_now:
++                            save_state(state_file, state)
++                            continue
++                        if unlimited:
++                            # An idle UI alone is not proof of failure. Wait for the original
++                            # result without sending extra model prompts or redispatching.
++                            state["app_state"] = "working"
+                             save_state(state_file, state)
+                             continue
+                         if files_moved:
+--- a/mcp_server.py
++++ b/mcp_server.py
+@@ -5,7 +5,6 @@
+ 
+ import concurrent.futures
+ import json
+-import math
+ import re
+ import stat
+ import os
+@@ -36,10 +35,6 @@
+     "/sbin",
+ ]
+ 
+-DEFAULT_TIMEOUT_MIN = 0.0  # 任务执行不限时。wait_seconds 只控制单次 MCP 响应。
+-DEFAULT_WAIT_SECONDS = 145.0
+-BACKGROUND_PROBE_SECONDS = 2.5
+-MAX_SYNC_WAIT_SECONDS = 165.0
+ BRIEF_TTL_SECONDS = 86400.0
+ 
+ _SEQ_LOCK = threading.Lock()
+@@ -55,18 +50,43 @@
+     return f"{int(time.time())}-{os.getpid()}-{seq}-{uuid.uuid4().hex[:8]}"
+ 
+ 
+-def _reap_detached_proc(proc: subprocess.Popen, out_path: Path | None = None) -> None:
+-    """Wait on detached background child in a daemon thread so no zombie (<defunct>) accumulates."""
+-    try:
+-        proc.wait()
+-    except Exception:
+-        pass
++def _registered_task(pid: int, brief_path: Path) -> dict:
++    # The CLI canonicalizes /tmp to /private/tmp on macOS. Match both the
++    # launch-specific brief and PID so a recycled PID cannot attach old work.
++    for file in (STATE_DIR / "tasks").glob(f"*-{pid}.json"):
++        if file.is_symlink():
++            continue
++        meta = _read_json_safe(file)
++        tid = meta.get("task_id")
++        brief = meta.get("brief_src")
++        if (meta.get("pid") != pid or not isinstance(tid, str) or not isinstance(brief, str)
++                or not re.fullmatch(r"[0-9]{8}-[0-9]{6}(?:-[0-9]{2})?", tid)
++                or file.name != f"{tid}-{pid}.json"):
++            continue
++        try:
++            if Path(brief).resolve() == brief_path.resolve():
++                return meta
++        except (OSError, ValueError, RuntimeError):
++            continue
++    return {}
++
++
++def _reap_detached_proc(proc, out_path: Path, brief_path: Path) -> None:
++    try:
++        rc = proc.wait()
++        # Only a confirmed child exit can supply a missing failure receipt.
++        # Missing samples, PID probes and elapsed time never settle a task.
++        meta = _registered_task(proc.pid, brief_path)
++        if meta.get("status") in ("queued", "dispatching", "running"):
++            target = STATE_DIR / "tasks" / f"{meta['task_id']}-{proc.pid}.json"
++            meta.update(status="exited", exit_code=rc, error="执行进程已退出且没有写入终态，请核实原任务；不要重派。")
++            tmp = target.with_suffix(f".{uuid.uuid4().hex}.tmp")
++            with tmp.open("x", encoding="utf-8") as stream:
++                json.dump(meta, stream, ensure_ascii=False)
++            tmp.replace(target)
+     finally:
+-        if out_path is not None:
+-            try:
+-                out_path.unlink(missing_ok=True)
+-            except OSError:
+-                pass
++        out_path.unlink(missing_ok=True)
++        brief_path.unlink(missing_ok=True)
+ 
+ 
+ def _subprocess_env() -> dict[str, str]:
+@@ -79,41 +99,23 @@
+     return env
+ 
+ 
+-SERVER_INFO = {"name": "gemini-app", "version": "1.2.1"}
++SERVER_INFO = {"name": "gemini-app", "version": "1.2.2"}
+ PROTOCOL_VERSION = "2024-11-05"
+ 
+ TOOLS = [
+     {
+         "name": "dispatch",
+         "description": (
+-            "向本机 Gemini App 任务模式派发新任务。默认最多等待 145 秒，超时未完成则保留后台进程并优雅返回"
+-            " running 状态与 task_id/conv_id（不触发客户端 3 分钟报错）；传 background=true 可在 2.5 秒健康检查后立即后台返回。"
+-            "等待期间同一连接的 status 查询不会被阻塞。"
++            "派发 Gemini App 任务。取得任务号即回传，执行和等待无期限。running 必须单独运行 wait_command 一次，等后台完成通知。"
+         ),
+         "inputSchema": {
+             "type": "object",
+             "properties": {
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                 "brief_text": {"type": "string", "description": "短任务书：目标、输入路径、权限边界、验收条件。摘要模式最多 1200 字"},
+-                "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+-                "timeout_min": {
+-                    "type": "number",
+-                    "minimum": 0,
+-                    "description": "任务时限（分钟），优先于 timeout。0 或均省略时不限时，用户明确要求限时时才传正数。",
+-                },
+                 "model": {
+                     "type": "string",
+                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+-                },
+-                "background": {
+-                    "type": "boolean",
+-                    "description": "是否异步后台派发（仅短检不阻塞），默认 false",
+-                    "default": False,
+-                },
+-                "wait_seconds": {
+-                    "type": "number",
+-                    "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
+-                    "default": 145,
+                 },
+             },
+             "required": ["dir", "brief_text"],
+@@ -122,8 +124,7 @@
+     {
+         "name": "followup",
+         "description": (
+-            "在已有 Gemini App 对话（conv_id）中继续追问。默认最多等待 145 秒，超时不杀进程转为返回 running；"
+-            "传 background=true 可异步后台执行。"
++            "在原 Gemini App 会话追问；取得任务号即回传。执行和等待无期限，running 时单独运行 wait_command 一次。"
+         ),
+         "inputSchema": {
+             "type": "object",
+@@ -131,25 +132,9 @@
+                 "conv_id": {"type": "string", "description": "要追问的会话 ID"},
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                 "text": {"type": "string", "description": "简短复核或返工要求；不得用于独立审查"},
+-                "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+-                "timeout_min": {
+-                    "type": "number",
+-                    "minimum": 0,
+-                    "description": "任务时限（分钟），优先于 timeout。0 或均省略时不限时，用户明确要求限时时才传正数。",
+-                },
+                 "model": {
+                     "type": "string",
+                     "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+-                },
+-                "background": {
+-                    "type": "boolean",
+-                    "description": "是否异步后台派发（仅短检不阻塞），默认 false",
+-                    "default": False,
+-                },
+-                "wait_seconds": {
+-                    "type": "number",
+-                    "description": "同步模式下 MCP 最多等待秒数（默认 145，上限 165；超时不杀任务，转为返回 running）",
+-                    "default": 145,
+                 },
+             },
+             "required": ["conv_id", "dir", "text"],
+@@ -301,27 +286,6 @@
+         return False
+ 
+ 
+-def _resolve_timeout_minutes(args: dict) -> float:
+-    raw = args.get("timeout_min")
+-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+-        raw = args.get("timeout")
+-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+-        return DEFAULT_TIMEOUT_MIN
+-    if isinstance(raw, bool):
+-        raise ValueError("timeout/timeout_min 必须是数字")
+-    val = float(raw)
+-    if not math.isfinite(val) or val < 0:
+-        raise ValueError("timeout/timeout_min 必须是非负有限分钟数，0 表示不限时")
+-    return val
+-
+-
+-def _resolve_wait_seconds(args: dict) -> float:
+-    raw = args.get("wait_seconds")
+-    if raw is None or (isinstance(raw, str) and not raw.strip()):
+-        return DEFAULT_WAIT_SECONDS
+-    return float(raw)
+-
+-
+ def _require_str_arg(args: dict, key: str) -> str:
+     val = args.get(key)
+     if not isinstance(val, str) or not val.strip():
+@@ -329,27 +293,26 @@
+     return val
+ 
+ 
+-def _build_running_payload(pid: int, task_meta: dict, conv_id: str, log_path: Path, reason: str) -> dict:
+-    found_cid = conv_id or str(task_meta.get("conv_id") or "")
+-    result_path = str(task_meta.get("result_path") or "")
+-    return {
+-        "status": "running",
+-        "pid": pid,
+-        "task_id": str(task_meta.get("task_id") or ""),
+-        "conv_id": found_cid,
+-        "result_path": result_path,
+-        "log_path": str(log_path),
+-        "message": reason,
+-    }
++def _build_running_payload(pid, task_meta, conv_id):
++    task_id = task_meta["task_id"]
++    payload = {"status": "running", "pid": pid, "task_id": task_id,
++               "conv_id": task_meta.get("conv_id") or conv_id,
++               "message": "任务已登记，等待无期限。立即单独运行 wait_command 一次，后台等待完成通知；不查询进度、不重派。"}
++    script = Path.home() / ".gemini/config/plugins/geminidock-panel/scripts/wait-task.mjs"
++    node = shutil.which("node", path=_subprocess_env()["PATH"])
++    if node and script.is_file():
++        def quote(value):
++            return "'" + str(value).replace("'", "'\\''") + "'"
++        payload["wait_command"] = f"{quote(Path(node).resolve())} {quote(script)} --task-id {task_id}"
++    else:
++        payload["message"] = "任务已登记。按插件提示使用本地等待器无限期等原任务，不查询进度、不重派。"
++    return payload
+ 
+ 
+ def _run_dispatch(
+     project_dir: str,
+     brief_text: str,
+-    timeout: float,
+     conv_id: str = "",
+-    background: bool = False,
+-    wait_seconds: float = DEFAULT_WAIT_SECONDS,
+     model: str = "",
+     result_mode: str = "summary",
+     independent_review: bool = False,
+@@ -372,12 +335,12 @@
+     _cleanup_old_files(logs_dir)
+ 
+     stamp = _next_stamp()
+-    brief_path = briefs_dir / f"brief-{stamp}.md"
++    brief_path = (briefs_dir / f"brief-{stamp}.md").resolve()
+     brief_path.write_text(brief_text, encoding="utf-8")
+     out_path = logs_dir / f"out-{stamp}.log"
+     log_path = logs_dir / f"run-{stamp}.log"
+ 
+-    cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
++    cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", "0"]
+     if independent_review:
+         cmd.append("--independent-review")
+     if conv_id:
+@@ -401,55 +364,22 @@
+         out_file.close()
+         log_file.close()
+ 
+-    effective_wait = BACKGROUND_PROBE_SECONDS if background else min(max(0.1, float(wait_seconds)), MAX_SYNC_WAIT_SECONDS)
+-    deadline = time.monotonic() + effective_wait
+-    rc: int | None = None
+-    next_check = time.monotonic() + 5
+-    def current_task():
+-        meta = _find_task_by_pid(proc.pid)
+-        if meta.get("brief_src") and meta["brief_src"] != str(brief_path):
+-            return {}
+-        return meta
++    # This is a registration handshake, not a synchronous wait on the Gemini job.
++    # No response clock and no PID-only receipt. A long task lives outside MCP.
+     while True:
+         rc = proc.poll()
++        task_meta = _registered_task(proc.pid, brief_path)
+         if rc is not None:
+             break
+-        remaining = deadline - time.monotonic()
+-        if remaining <= 0:
+-            break
+-        if time.monotonic() >= next_check:
+-            sample = current_task()
+-            if sample.get("brief_src") == str(brief_path) and sample.get("app_state") == "needs_attention":
+-                break
+-            next_check = time.monotonic() + 5
+-        time.sleep(min(0.25, remaining))
+-
+-    task_meta = current_task()
+-    if rc is None:
+-        # 仍在后台运行：短暂探测一次已落盘的 task_id/conv_id，若探测期间已退出则直接转入完成/报错分支
+-        if not task_meta:
+-            probe_end = time.monotonic() + 0.5
+-            while time.monotonic() < probe_end:
+-                rc = proc.poll()
+-                if rc is not None:
+-                    break
+-                task_meta = current_task()
+-                if task_meta:
+-                    break
+-                time.sleep(0.05)
+-        else:
+-            rc = proc.poll()
+-
+-    if rc is None:
+-        threading.Thread(target=_reap_detached_proc, args=(proc, out_path), daemon=True).start()
+-        if task_meta.get("app_state") == "needs_attention":
+-            return _receipt(task_meta, result_mode, "running")
+-        reason = "只启动一次本地等待器。转后台后停止本轮，等完成消息；禁止定时查询或重派。"
+-        payload = _build_running_payload(proc.pid, task_meta, conv_id, log_path, reason)
+-        if result_mode == "summary":
+-            payload.pop("log_path", None)
+-            payload.pop("result_path", None)
+-        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
++        if task_meta:
++            threading.Thread(target=_reap_detached_proc, args=(proc, out_path, brief_path), daemon=True).start()
++            if task_meta.get("status") in ("done", "failed", "timeout", "cancelled", "exited", "error"):
++                return _receipt(task_meta, result_mode, task_meta["status"], task_meta.get("error", ""))
++            if task_meta.get("app_state") == "needs_attention":
++                return _receipt(task_meta, result_mode, "running")
++            payload = _build_running_payload(proc.pid, task_meta, conv_id)
++            return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
++        time.sleep(0.1)
+ 
+     # 进程已结束：清理临时 brief 与 stdout 暂存并读取结果
+     stdout_text = _read_text_safe(str(out_path)).strip()
+@@ -570,10 +500,7 @@
+                 res = _run_dispatch(
+                     _require_str_arg(args, "dir"),
+                     _require_str_arg(args, "brief_text"),
+-                    _resolve_timeout_minutes(args),
+                     independent_review=args.get("independent_review", False),
+-                    background=bool(args.get("background", False)),
+-                    wait_seconds=_resolve_wait_seconds(args),
+                     model=str(args.get("model") or ""),
+                     result_mode=mode,
+                 )
+@@ -581,10 +508,7 @@
+                 res = _run_dispatch(
+                     _require_str_arg(args, "dir"),
+                     _require_str_arg(args, "text"),
+-                    _resolve_timeout_minutes(args),
+                     conv_id=_require_str_arg(args, "conv_id"),
+-                    background=bool(args.get("background", False)),
+-                    wait_seconds=_resolve_wait_seconds(args),
+                     model=str(args.get("model") or ""),
+                     result_mode=mode,
+                 )

@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { preparePoolSlot } from "../lib/diagnostics.mjs";
+import { collectIdentityAndPermissions, preparePoolSlot, sanitizeDiagnosticText } from "../lib/diagnostics.mjs";
 
 async function stubCli(home, script) {
   const dir = path.join(home, ".local", "bin");
@@ -13,7 +13,21 @@ async function stubCli(home, script) {
   return file;
 }
 
+test("permission diagnostics do not report missing protected paths as hardened", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-perms-"));
+  const stateDir = path.join(root, "missing-state");
+  try {
+    const result = await collectIdentityAndPermissions({ stateDir });
+    assert.equal(result.hardeningSummary, "权限状态未知：未找到可检查的运行状态文件。");
+    assert.ok(result.permissions.every((item) => item.hardened === null));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test("preparePoolSlot validates the directory and CLI presence", async () => {
+  assert.equal(sanitizeDiagnosticText("文件：/用户/项目「/临时/目录」"), "文件：<路径>「<路径>」");
+  assert.equal(sanitizeDiagnosticText("槽位 1/1 https://example.invalid/a"), "槽位 1/1 https://example.invalid/a");
   assert.deepEqual(await preparePoolSlot({ dir: "relative/path" }), { ok: false, error: "invalid_dir" });
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-home-"));
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "gdp-work-"));
@@ -66,6 +80,11 @@ test("preparePoolSlot reports exit-13 failures and timeouts", async () => {
     assert.equal(timedOut.ok, false);
     assert.equal(timedOut.error, "timeout");
     assert.equal(timedOut.timedOut, true);
+
+    await stubCli(home, "#!/bin/sh\nsleep 0.25\nexit 0\n");
+    const unlimited = await preparePoolSlot({ dir: workDir, home, timeoutMs: 0 });
+    assert.equal(unlimited.ok, true);
+    assert.equal(unlimited.timedOut, false);
   } finally {
     await fs.rm(home, { recursive: true, force: true });
     await fs.rm(workDir, { recursive: true, force: true });

@@ -10,8 +10,8 @@
  * HTML/JS/CSS contain no data and carry a strict CSP. The SDK's default
  * agentapi routes are overridden with 403: this plugin never creates agents.
  *
- * This sidecar never dispatches, cancels, calls AX or spawns GeminiDock during
- * polling. The only subprocesses it runs are the user-triggered diagnostics.
+ * Polling reads state without spawning GeminiDock. Manual diagnostics, slot
+ * preparation and account rebuilds may launch CLI/AX operations.
  */
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -26,14 +26,25 @@ import { nonEmptyString, readJsonFileSafe, resolveGeminiDockStateDir, resolvePlu
 import {
   CURRENT_RISK_ACK_VERSION,
   RISK_NOTICE_TEXT,
+  isRiskAcknowledged,
   loadSettings,
   saveSettingsPatch,
   summarizeSettings
 } from "../../lib/settings.mjs";
 import { RESULT_MAX_BYTES, RESULT_MAX_LINES, createSnapshotReader } from "../../lib/state-reader.mjs";
 import { normalizeWorkspacePaths } from "../../lib/workspaces.mjs";
+import { withProcessLock } from "../../lib/process-lock.mjs";
+import { createUsageReader, publicBalance, validConversation } from "../../lib/panel-usage.mjs";
+import { readQuota } from "../../lib/task-usage.mjs";
+import { ENABLE_COMMAND, readPluginEnabled, setPluginEnabled } from "../../lib/plugin-switch.mjs";
 
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "0.5.0";
+export const WAIT_POLICY = Object.freeze({
+  taskTimeoutSeconds: 0,
+  longOperationTimeoutSeconds: 0,
+  completion: "terminal-state",
+  pollIntervalMs: 1500
+});
 export const MAX_BODY_BYTES = 64 * 1024;
 export const RECENT_TASK_LIMIT = 10;
 export const REQUIRED_ENV = Object.freeze([
@@ -142,10 +153,13 @@ function json(Response, status, body) {
 function wrap(Response, fn) {
   return async (data) => {
     try {
-      if (data && JSON.stringify(data).length > MAX_BODY_BYTES) {
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        return json(Response, 400, { error: "invalid_request" });
+      }
+      if (Buffer.byteLength(JSON.stringify(data), "utf8") > MAX_BODY_BYTES) {
         return json(Response, 413, { error: "payload_too_large" });
       }
-      const result = await fn(data && typeof data === "object" && !Array.isArray(data) ? data : {});
+      const result = await fn(data);
       return result;
     } catch {
       return json(Response, 500, { error: "internal_error" });
@@ -171,16 +185,30 @@ export function installBodyLimit(server, maxBytes = MAX_BODY_BYTES) {
     }
     let seen = 0;
     let aborted = false;
+    let shapeChecked = !(req.method === "POST" && req.url?.startsWith("/api/"));
+    const reject = (status, error) => {
+      aborted = true;
+      if (!res.headersSent) {
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...NO_STORE_HEADERS });
+        res.end(JSON.stringify({ error }));
+      }
+      // The SDK must never receive an end event for a rejected request.
+      req.destroy();
+    };
+    // Decode across chunk boundaries before the SDK concatenates chunks.
+    // Continue enforcing the cap in UTF-8 bytes, including multibyte text.
+    req.setEncoding("utf8");
     req.on("data", (chunk) => {
       if (aborted) return;
-      seen += chunk.length;
-      if (seen > maxBytes) {
-        aborted = true;
-        if (!res.headersSent) {
-          res.writeHead(413, { "Content-Type": "application/json; charset=utf-8", ...NO_STORE_HEADERS });
-          res.end(JSON.stringify({ error: "payload_too_large" }));
-        }
-        req.destroy();
+      seen += Buffer.byteLength(chunk, "utf8");
+      if (seen > maxBytes) return reject(413, "payload_too_large");
+      if (!shapeChecked) {
+        const first = chunk.trimStart().charAt(0);
+        if (!first) return;
+        shapeChecked = true;
+        // The SDK copies JSON onto an empty object, losing the original
+        // array/scalar shape. Every nonempty API body must start an object.
+        if (first !== "{") reject(400, "invalid_request");
       }
     });
     for (const listener of listeners) listener(req, res);
@@ -196,12 +224,39 @@ function statusForSettingsReason(reason) {
   return 400;
 }
 
+const API_FIELDS = Object.freeze({
+  "/api/state": new Set(["workspaces", "conversationId"]),
+  "/api/quota": new Set(),
+  "/api/tasks/inspect": new Set(["taskId"]),
+  "/api/settings": new Set(["autoDelegateHint", "requestedModel", "acknowledgeRisk", "revokeRiskAcknowledgement", "resetToDefaults"]),
+  "/api/health-check": new Set(),
+  "/api/prepare-pool": new Set(["dir", "confirm", "count"]),
+  "/api/plugin/disable": new Set(["confirm"]),
+  "/api/account/sync": new Set(["workspaces", "rebuild"])
+});
+
+function hasOnlyFields(data, allowed) {
+  return Object.keys(data).every((key) => allowed.has(key));
+}
+
+function validWorkspaceInput(data) {
+  if (!Object.hasOwn(data, "workspaces")) return true;
+  return Array.isArray(data.workspaces) && data.workspaces.length <= 20 &&
+    data.workspaces.every((workspace) => normalizeWorkspacePaths([workspace]).length === 1);
+}
+
 function mcpConfiguredReader({ home }) {
   let cache = { meta: null, value: null };
   return async () => {
     const file = mcpConfigPath(home);
     const meta = await statMeta(file);
-    if (!meta) return { configured: null, note: "未找到 mcp_config.json；MCP 由 Antigravity 配置，本面板不会禁用它。" };
+    if (!meta) {
+      if (cache.meta) {
+        cache = { meta: null, value: { configured: null, note: "未找到 mcp_config.json；MCP 由 Antigravity 配置，本面板不会禁用它。" } };
+        return cache.value;
+      }
+      return { configured: null, note: "未找到 mcp_config.json；MCP 由 Antigravity 配置，本面板不会禁用它。" };
+    }
     if (cache.meta && sameMeta(cache.meta, meta)) return cache.value;
     const res = await readJsonFileSafe(file, { maxBytes: 256 * 1024 });
     let value = { configured: null, note: "mcp_config.json 无法解析；MCP 由 Antigravity 配置，本面板不会禁用它。" };
@@ -221,8 +276,10 @@ function mcpConfiguredReader({ home }) {
   };
 }
 
-export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, home }) {
+export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, home, sampleQuota = readQuota, switchPlugin = setPluginEnabled }) {
   const readMcp = mcpConfiguredReader({ home });
+  const readUsage = createUsageReader(dataDir);
+  let quotaInFlight;
   const memory = { lastDiagnostic: null };
 
   const stripPreview = (task) => {
@@ -232,33 +289,55 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
   };
 
   return {
+    // Only an explicit button press may query the CLI. Never mix this reading into task deltas.
+    "/api/quota": wrap(Response, async () => {
+      quotaInFlight ??= Promise.resolve().then(sampleQuota).then(publicBalance).catch(() => null)
+        .finally(() => { quotaInFlight = null; });
+      const balance = await quotaInFlight;
+      return { balance, available: Boolean(balance) };
+    }),
     "/api/state": wrap(Response, async (data) => {
+      if (!validWorkspaceInput(data)) return json(Response, 400, { error: "invalid_workspaces" });
+      if (Object.hasOwn(data, "conversationId") && !validConversation(data.conversationId)) return json(Response, 400, { error: "invalid_conversation" });
       const workspaces = normalizeWorkspacePaths(data.workspaces);
-      const [settingsRes, tasksRes, pool, observations, mcp, accountAlias, accountState] = await Promise.all([
+      const [settingsRes, tasksRes, pool, observations, mcp, accountAlias, accountState, usage, pluginEnabled] = await Promise.all([
         loadSettings(dataDir),
         reader.readRecentTasks({ limit: RECENT_TASK_LIMIT, withPreview: true, workspaces }),
         reader.readPool(),
         readObservations(dataDir, { limit: 5 }),
         readMcp(),
         readActiveAccountAlias({ home, env: process.env }),
-        readAccountState(dataDir)
+        readAccountState(dataDir),
+        readUsage(data.conversationId),
+        readPluginEnabled({ home })
       ]);
       const [current, ...rest] = tasksRes.tasks;
+      const latestInjection = observations.find((observation) => observation?.decided === "inject") ?? null;
       return {
         schemaVersion: 1,
         observedAt: new Date().toISOString(),
         connection: "ok",
-        plugin: { name: "geminidock-panel", version: PLUGIN_VERSION },
+        plugin: { name: "geminidock-panel", version: PLUGIN_VERSION, enabled: pluginEnabled },
         settings: summarizeSettings(settingsRes),
+        waitPolicy: WAIT_POLICY,
+        usage,
+        delegation: {
+          enabled: Boolean(settingsRes.ok && settingsRes.settings.autoDelegateHint),
+          requestedModel: settingsRes.ok ? settingsRes.settings.requestedModel : null,
+          execution: "agent-dispatch",
+          lastInjectionAt: latestInjection?.at ?? null,
+          confirmationRequired: Boolean(settingsRes.ok && settingsRes.settings.autoDelegateHint && !isRiskAcknowledged(settingsRes.settings))
+        },
         riskNotice: { version: CURRENT_RISK_ACK_VERSION, text: RISK_NOTICE_TEXT },
         hookScope: describeHookScope(HOOK_SCOPE),
         hook: {
           lastObservation: observations[0] ?? null,
           recentObservations: observations.length,
-          note: "Hook 注入：仅在下一个已验证的 SessionStart 会话生效，已存在会话不追溯。"
+          note: "Hook 注入：在已验证范围的 SessionStart 和每轮 PreInvocation 回调生效，不追溯此前消息。"
         },
         stateFreshness: tasksRes.freshness,
         workspaceScoped: Boolean(tasksRes.workspaceScoped),
+        scanLimited: Boolean(tasksRes.scanLimited),
         currentTask: current ?? null,
         recentTasks: rest.map(stripPreview),
         pool,
@@ -306,14 +385,18 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
 
     "/api/prepare-pool": wrap(Response, async (data) => {
       const dir = data.dir;
-      if (typeof dir !== "string" || !dir.trim() || !path.isAbsolute(dir) || dir.length > 1024) {
+      if (typeof dir !== "string" || !dir.trim() || !path.isAbsolute(dir) || dir.includes("\0") || dir.length > 1024) {
         return json(Response, 400, { error: "invalid_dir" });
       }
       if (data.confirm !== true) {
         return json(Response, 400, { error: "confirm_required" });
       }
-      const count = Number.isInteger(data.count) ? data.count : 1;
-      const res = await preparePoolSlot({ dir: dir.trim(), count, home });
+      if (Object.hasOwn(data, "count") && (!Number.isInteger(data.count) || data.count < 1 || data.count > 3)) {
+        return json(Response, 400, { error: "invalid_count" });
+      }
+      const count = data.count ?? 1;
+      const locked = await withProcessLock(dataDir, "account-sync", () => preparePoolSlot({ dir: dir.trim(), count, home }));
+      const res = locked.acquired ? locked.value : { ok: false, error: "sync_busy", retry: true };
       return {
         schemaVersion: 1,
         observedAt: new Date().toISOString(),
@@ -324,8 +407,22 @@ export function createHandlers({ Response, dataDir, stateDir, reader, runDiag, h
       };
     }),
 
+    // Disable only: once the host unloads the plugin, no sidecar is left to serve an enable call.
+    "/api/plugin/disable": wrap(Response, async (data) => {
+      if (data.confirm !== true) return json(Response, 400, { error: "confirm_required" });
+      const res = await switchPlugin(false, { home });
+      return { schemaVersion: 1, observedAt: new Date().toISOString(), ...res, enableCommand: ENABLE_COMMAND };
+    }),
+
     "/api/account/sync": wrap(Response, async (data) => {
+      if (!validWorkspaceInput(data)) return json(Response, 400, { error: "invalid_workspaces" });
+      if (Object.hasOwn(data, "rebuild") && typeof data.rebuild !== "boolean") {
+        return json(Response, 400, { error: "invalid_rebuild" });
+      }
       const workspaces = normalizeWorkspacePaths(data.workspaces);
+      if (data.rebuild === true && workspaces.length === 0) {
+        return json(Response, 400, { error: "workspace_required" });
+      }
       const rebuild = data.rebuild === true;
       const res = await syncAccount({
         dataDir,
@@ -391,7 +488,14 @@ export async function startServer({
 
   const handlers = createHandlers({ Response, dataDir, stateDir, reader, runDiag, home });
   for (const [route, handler] of Object.entries(handlers)) {
-    app.api(route, handler, "POST");
+    const allowed = API_FIELDS[route];
+    app.api(route, async (data) => {
+      if (!data || typeof data !== "object" || Array.isArray(data) || Object.getPrototypeOf(data) !== Object.prototype) {
+        return json(Response, 400, { error: "invalid_request" });
+      }
+      if (!hasOnlyFields(data, allowed)) return json(Response, 400, { error: "unknown_field" });
+      return handler(data);
+    }, "POST");
   }
 
   // run() registers the SDK's default agentapi routes synchronously before

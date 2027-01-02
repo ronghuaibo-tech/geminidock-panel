@@ -9,45 +9,135 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="titles">
-      <h1>Gemini 客户端控制台</h1>
+    <div class="brand-lockup">
+      <div class="eyebrow">GeminiDock</div>
+      <div class="title-line">
+        <h1>客户端控制台</h1>
+        <span id="version-label" class="version">0.5.0</span>
+      </div>
       <div class="row left">
         <span id="conn-state" class="pill muted">连接中…</span>
-        <span class="hint">插件启用状态见 Antigravity 插件管理；此处只报告能否访问 sidecar。</span>
+        <span class="hint">状态按当前会话工作区读取</span>
       </div>
     </div>
     <button id="btn-refresh" class="btn small" type="button">刷新状态</button>
   </header>
 
   <main>
-    <section class="card" id="card-settings" aria-labelledby="h-settings">
-      <div class="card-head">
-        <h2 id="h-settings">设置</h2>
-        <span class="meta" id="settings-source"></span>
-      </div>
-      <div id="settings-error" class="notice error" hidden></div>
+    <section class="card plugin-card" aria-labelledby="h-plugin">
       <div class="row">
         <div class="field">
-          <span class="field-label">自动委派提示</span>
-          <span class="hint">仅向已验证的 SessionStart 会话注入委派建议；不阻止直接调用 gemini-app MCP。</span>
+          <h2 id="h-plugin">插件总开关</h2>
+          <span class="hint" id="plugin-note">已启用。关闭后整个插件停止加载。</span>
         </div>
-        <button id="toggle-hint" class="switch" role="switch" aria-checked="false" aria-label="自动委派提示" type="button">
+        <button id="toggle-plugin" class="switch" role="switch" aria-checked="true" aria-labelledby="h-plugin" type="button">
           <span class="knob"></span>
         </button>
       </div>
-      <p class="hint" id="hook-scope-line">Hook 注入范围：待 M0 验证</p>
-      <div class="divider"></div>
-      <div class="row">
-        <div class="field">
-          <span class="field-label">默认请求模型（requestedModel）</span>
-          <span class="hint">只作为委派建议中的 model 参数；不证明服务端实际执行模型。</span>
-        </div>
-        <div class="seg" id="model-seg" role="radiogroup" aria-label="默认请求模型">
-          <button type="button" data-model="Neon" role="radio" aria-checked="false">Neon</button>
-          <button type="button" data-model="Helium" role="radio" aria-checked="false">Helium</button>
+      <div id="plugin-dialog" class="dialog" hidden>
+        <h3>关闭整个插件？</h3>
+        <p class="hint">反重力会停止加载本插件的面板、Hook、工具门禁和两个代理。设置与任务记录保留，正在执行的 Gemini 任务不会取消。gemini-app MCP 是单独配置的，不会随之关闭。</p>
+        <p class="hint">关闭后本面板无法再打开插件。请在反重力的插件管理中启用，或在终端运行 <code>agy plugin enable geminidock-panel</code>。</p>
+        <div class="actions">
+          <button id="btn-plugin-confirm" class="btn danger" type="button">关闭插件</button>
+          <button id="btn-plugin-cancel" class="btn" type="button">取消</button>
         </div>
       </div>
+      <div id="plugin-off" class="notice info" role="status" hidden></div>
+    </section>
+    <section class="card model-card" aria-labelledby="h-model">
       <div class="row">
+        <h2 id="h-model">客户端模型</h2>
+        <div class="seg" id="model-seg" role="radiogroup" aria-labelledby="h-model">
+          <button type="button" data-model="Neon" role="radio" aria-checked="false" disabled>Neon</button>
+          <button type="button" data-model="Helium" role="radio" aria-checked="false" disabled>Helium</button>
+        </div>
+      </div>
+      <p class="hint" id="model-note" role="status">正在读取已保存的选择…</p>
+    </section>
+    <section class="card hero-card" id="card-current" aria-labelledby="h-current">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">运行概览</div>
+          <h2 id="h-current">当前任务</h2>
+        </div>
+        <span class="meta" id="current-meta"></span>
+      </div>
+      <div class="status-grid" aria-label="任务运行状态">
+        <div class="status-cell">
+          <span class="status-label">任务状态</span>
+          <strong id="task-progress">等待状态读取</strong>
+        </div>
+        <div class="status-cell">
+          <span class="status-label">已运行</span>
+          <strong id="task-elapsed">—</strong>
+        </div>
+        <div class="status-cell">
+          <span class="status-label">等待策略</span>
+          <strong id="wait-policy-line">持续等待</strong>
+        </div>
+      </div>
+      <div class="signal-list">
+        <p id="delegation-line" class="signal">自动委派：未知</p>
+        <p id="hook-injection-line" class="signal">最近 Hook：尚无提示送达记录</p>
+      </div>
+    </section>
+
+    <section class="card usage-card" id="card-usage" aria-labelledby="h-usage">
+      <div class="card-head">
+        <h2 id="h-usage">反重力用量</h2>
+        <button id="btn-quota" type="button" class="btn small">查当前余额</button>
+      </div>
+      <div id="quota-live" class="balance" role="status" hidden></div>
+      <div class="row usage-filter">
+        <label class="hint" for="usage-range" id="usage-scope">按请求</label>
+        <select id="usage-range" aria-label="选择要查看的请求" hidden></select>
+      </div>
+      <div id="usage-body" class="empty">正在读取用量…</div>
+      <details id="usage-more" hidden>
+        <summary>调用明细与 Token</summary>
+        <div id="usage-detail"></div>
+      </details>
+      <p class="fineprint">按账户窗口实测，包含同期其他会话的用量。余额查询不计入任务对比。</p>
+    </section>
+
+    <section class="card" id="card-evidence" aria-labelledby="h-evidence">
+      <h2 id="h-evidence">任务详情与结果</h2>
+      <div id="current-task" class="empty">尚未读取到任务（状态目录中没有任务文件，或读取失败）</div>
+      <div class="error-strip" id="current-error" hidden></div>
+      <div class="preview-label" id="preview-label" hidden>
+        <span class="name" id="preview-name">result.md · 末尾预览</span>
+        <span class="hint" id="preview-truncated"></span>
+      </div>
+      <pre id="result-preview" class="preview" hidden></pre>
+      <div class="actions">
+        <button id="btn-reread" class="btn small" type="button" hidden>重新读取</button>
+        <span class="hint" id="result-path-note"></span>
+      </div>
+    </section>
+
+    <details class="card" id="card-settings" aria-labelledby="h-settings">
+      <summary class="card-head">
+        <div>
+          <div class="eyebrow">控制</div>
+          <h2 id="h-settings">设置</h2>
+        </div>
+        <span class="meta" id="settings-source"></span>
+      </summary>
+      <div id="settings-error" class="notice error" hidden></div>
+      <div class="row setting-row">
+        <div class="field">
+          <span class="field-label">自动委派</span>
+          <span class="hint">开启后 App 主会话仅统筹和最终验收，限制写入、任意命令、原生子代理、其他 MCP 和定时查进度。Gemini 负责执行、测试、复核与返工。关闭后解除插件门禁。</span>
+        </div>
+        <button id="toggle-hint" class="switch" role="switch" aria-checked="false" aria-label="自动委派" type="button">
+          <span class="knob"></span>
+        </button>
+      </div>
+      <p class="hint" id="hook-scope-line">Hook 注入范围：待验证</p>
+      <div class="divider"></div>
+      <p class="hint">上方模型只控制 Gemini 客户端。反重力主会话的模型和思考档位请在宿主选择器中切换。</p>
+      <div class="row risk-row">
         <span class="hint" id="risk-line">风险确认：未确认</span>
         <div class="actions flush">
           <button id="btn-revoke" class="btn small danger" type="button" hidden>撤回风险确认</button>
@@ -62,58 +152,76 @@
           <button id="btn-risk-cancel" class="btn" type="button">取消</button>
         </div>
       </div>
+    </details>
+
+    <section class="card operations-card" id="card-operations" aria-labelledby="h-operations">
+      <div class="card-head">
+        <div>
+          <div class="eyebrow">按需操作</div>
+          <h2 id="h-operations">检查与准备</h2>
+        </div>
+        <span class="meta">长操作持续等待</span>
+      </div>
+      <div class="operation-row">
+        <div class="operation-copy">
+          <strong>环境诊断</strong>
+          <span class="hint">检查 sidecar、权限、MCP 与 Gemini.app 状态。</span>
+        </div>
+        <div class="operation-actions">
+          <button id="btn-diag" class="btn" type="button">运行诊断</button>
+          <button id="btn-stop-diag" class="btn small stop" type="button" hidden>停止等待</button>
+        </div>
+      </div>
+      <div id="diag-progress" class="wait-line" hidden></div>
+      <div class="operation-row">
+        <div class="operation-copy">
+          <strong>预建当前工作区槽位</strong>
+          <span class="hint">为当前工作区准备一个可复用会话槽位。</span>
+        </div>
+        <div class="operation-actions">
+          <button id="btn-prepare" class="btn" type="button">预建槽位</button>
+          <button id="btn-stop-prepare" class="btn small stop" type="button" hidden>停止等待</button>
+        </div>
+      </div>
+      <div id="prepare-progress" class="wait-line" hidden></div>
+      <div id="prepare-result" class="notice info" hidden></div>
+      <div class="operation-row">
+        <div class="operation-copy">
+          <strong>同步账号并重建槽位</strong>
+          <span class="hint">检测账号变化后处理旧槽位，并为当前工作区重建。</span>
+        </div>
+        <div class="operation-actions">
+          <button id="btn-account" class="btn" type="button">检测并重建</button>
+          <button id="btn-stop-account" class="btn small stop" type="button" hidden>停止等待</button>
+        </div>
+      </div>
+      <div id="account-progress" class="wait-line" hidden></div>
+      <div id="account-result" class="notice info" hidden></div>
     </section>
 
-    <section class="card" id="card-current" aria-labelledby="h-current">
-      <div class="card-head">
-        <h2 id="h-current">当前任务</h2>
-        <span class="meta" id="current-meta"></span>
-      </div>
-      <div id="current-task" class="empty">尚未读取到任务（状态目录中没有任务文件，或读取失败）</div>
-      <div class="preview-label" id="preview-label" hidden>
-        <span class="name" id="preview-name">result.md · 末尾预览</span>
-        <span class="hint" id="preview-truncated"></span>
-      </div>
-      <pre id="result-preview" class="preview" hidden></pre>
-      <div class="actions">
-        <button id="btn-reread" class="btn small" type="button" hidden>重新读取</button>
-        <span class="hint" id="result-path-note"></span>
-      </div>
-    </section>
-
-    <section class="card" id="card-env" aria-labelledby="h-env">
-      <div class="card-head">
-        <h2 id="h-env">环境</h2>
+    <details class="card" id="card-env" aria-labelledby="h-env">
+      <summary class="card-head">
+        <div>
+          <div class="eyebrow">维护</div>
+          <h2 id="h-env">环境详情</h2>
+        </div>
         <span class="meta" id="diag-time">尚未运行诊断</span>
-      </div>
+      </summary>
       <div class="stack">
         <p class="hint" id="pool-line">池：未知</p>
         <p class="hint" id="mcp-line">GeminiDock MCP：未知</p>
         <p class="hint" id="hook-last-line">Hook 观察：尚无记录</p>
         <p class="hint" id="account-line">Gemini.app 账号：未知</p>
       </div>
-      <div class="actions">
-        <button id="btn-diag" class="btn" type="button">运行环境诊断</button>
-        <span class="fineprint flush">可能访问辅助功能、唤起/检查 Gemini.app 窗口、影响显示器防休眠或触发 helper 编译；每项检查单独显示耗时与结果。</span>
-      </div>
       <ul id="diag-list" class="list" hidden></ul>
-      <div class="divider"></div>
-      <div class="actions">
-        <button id="btn-prepare" class="btn" type="button">为当前工作区预建槽位</button>
-        <span class="fineprint flush">调用 gemini-app-run prepare-pool：可能短暂唤起/操作 Gemini.app，为该目录占用一个空闲会话槽位（按目录一次即可，之后派发自动复用）。</span>
-      </div>
-      <div id="prepare-result" class="notice info" hidden></div>
-      <div class="divider"></div>
-      <div class="actions">
-        <button id="btn-account" class="btn" type="button">检测账号并重建槽位</button>
-        <span class="fineprint flush">检测到 Gemini.app 切换账号时（自动路径）会备份并清理旧账号的空闲槽位，再为当前工作区重建槽位；此按钮可手动强制重建本工作区槽位（可能短暂唤起/操作 Gemini.app）。</span>
-      </div>
-      <div id="account-result" class="notice info" hidden></div>
-    </section>
+    </details>
 
-    <section class="card" id="card-recent" aria-labelledby="h-recent">
+    <section class="card recent-card" id="card-recent" aria-labelledby="h-recent">
       <div class="card-head">
-        <h2 id="h-recent">最近任务</h2>
+        <div>
+          <div class="eyebrow">历史</div>
+          <h2 id="h-recent">最近任务</h2>
+        </div>
         <span class="meta" id="recent-meta"></span>
       </div>
       <ul id="recent-list" class="list"></ul>

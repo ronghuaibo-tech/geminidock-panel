@@ -1,0 +1,400 @@
+--- a/gemini-app-run
++++ b/gemini-app-run
+@@ -2387,6 +2387,10 @@
+ def cmd_run(args) -> int:
+     ensure_state_dirs()
+ 
++    independent = bool(getattr(args, "independent_review", False))
++    if independent and getattr(args, "conv_id", None):
++        eprint("独立审查不允许传入原会话")
++        return 2
+     project_dir = Path(args.dir).expanduser().resolve()
+     if not project_dir.exists() or not project_dir.is_dir():
+         eprint(f"错误：项目文件夹不存在或不是目录：{project_dir}")
+@@ -2545,7 +2549,7 @@
+     force_new_conv = False
+     local_excluded_convs: set[str] = set()
+     dispatch_enter_ts: float | None = None
+-    if target_conv_id:
++    if target_conv_id or independent:
+         with fair_lock("followup-dispatch", LOCK_PRIORITY_LOW, deadline_ts=dispatch_deadline_ts) as locked:
+             if not locked:
+                 code = 13
+@@ -2561,7 +2565,22 @@
+                     pool = load_pool()
+                     if reap_dead_pool_leases(pool):
+                         save_pool(pool)
+-                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
++                if independent:
++                    # A normal dispatch can reuse a historic sidebar conversation. Create a new
++                    # slot under the existing UI lock and bind the send to that exact slot only.
++                    created, slot = run_helper_json(["prepare-pool-slot", "--dir", str(project_dir)])
++                    target_conv_id = slot.get("conv_id") or ""
++                    fresh = (created == 0 and slot.get("ok") and target_conv_id
++                             and target_conv_id not in pool.get("conversations", {})
++                             and os.path.realpath(slot.get("mount_dir") or mount_dir) == os.path.realpath(mount_dir))
++                    if fresh and slot.get("slot_idle_ready") is False:
++                        fresh = wait_prepared_slot_idle(target_conv_id)
++                    if not fresh:
++                        healthy, h_code, h_err, h_data = False, 13, "独立审查未获得全新可用会话，未发送审查任务", {}
++                    else:
++                        healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
++                else:
++                    healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
+                 if not healthy:
+                     code = h_code
+                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
+@@ -2593,7 +2612,7 @@
+                                     eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
+                             code = 0
+                             resp = dict(c_resp)
+-                            resp["dispatch_mode"] = "followup"
++                            resp["dispatch_mode"] = "independent_review" if independent else "followup"
+                             resp["conv_id"] = target_conv_id
+                             resp.setdefault("mount_dir", target_mount)
+                             actual_mount_now = os.path.realpath(resp.get("mount_dir") or target_mount)
+@@ -3350,7 +3369,7 @@
+                                     f"（连续第 {continue_send_fail_count}/{MAX_CONTINUE_SEND_FAILS} 次）：{err_detail}"
+                                 )
+                                 if continue_send_fail_count >= MAX_CONTINUE_SEND_FAILS:
+-                                    if redispatch_count < MAX_REDISPATCH_NEW_CONV:
++                                    if not independent and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                                         old_cid = active_conv_id
+                                         redispatch_count += 1
+                                         local_excluded_convs.add(old_cid)
+@@ -3500,6 +3519,7 @@
+     p.add_argument("--app-tag", help="运行目录对应的 4 位短编号（写进任务状态与池记录）")
+     p.add_argument("--line", help="派活所属线名（未显式传 --conv-title 时可自动拼标题）")
+     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
++    p.add_argument("--independent-review", action="store_true", help="只在全新会话中执行独立审查，无法确认则不派发")
+     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
+     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
+     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="任务时限（分钟），默认 0 表示无限期等待 DONE 或手动取消")
+--- a/mcp_server.py
++++ b/mcp_server.py
+@@ -6,6 +6,8 @@
+ import concurrent.futures
+ import json
+ import math
++import re
++import stat
+ import os
+ import shutil
+ import subprocess
+@@ -77,7 +79,7 @@
+     return env
+ 
+ 
+-SERVER_INFO = {"name": "gemini-app", "version": "1.2.0"}
++SERVER_INFO = {"name": "gemini-app", "version": "1.2.1"}
+ PROTOCOL_VERSION = "2024-11-05"
+ 
+ TOOLS = [
+@@ -92,7 +94,7 @@
+             "type": "object",
+             "properties": {
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+-                "brief_text": {"type": "string", "description": "任务书正文内容"},
++                "brief_text": {"type": "string", "description": "短任务书：目标、输入路径、权限边界、验收条件。摘要模式最多 1200 字"},
+                 "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+                 "timeout_min": {
+                     "type": "number",
+@@ -128,7 +130,7 @@
+             "properties": {
+                 "conv_id": {"type": "string", "description": "要追问的会话 ID"},
+                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+-                "text": {"type": "string", "description": "追问内容"},
++                "text": {"type": "string", "description": "简短复核或返工要求；不得用于独立审查"},
+                 "timeout": {"type": "number", "minimum": 0, "description": "任务时限（分钟），默认 0 表示不限时", "default": DEFAULT_TIMEOUT_MIN},
+                 "timeout_min": {
+                     "type": "number",
+@@ -155,7 +157,7 @@
+     },
+     {
+         "name": "status",
+-        "description": "查看 gemini-app-run 任务状态；传入 task_id 时直接返回该任务结构化状态及已生成的 result.md 内容。",
++        "description": "按 task_id 回收一次终态摘要和证据路径；不要用于定时轮询。",
+         "inputSchema": {
+             "type": "object",
+             "properties": {
+@@ -165,6 +167,73 @@
+         },
+     },
+ ]
++
++
++for tool in TOOLS:
++    fields = tool["inputSchema"]["properties"]
++    fields["result_mode"] = {"type": "string", "enum": ["summary", "full"], "default": "summary",
++                             "description": "默认只返回短验收摘要和完整证据路径。full 供非统筹模式显式读取。"}
++    if tool["name"] == "dispatch":
++        fields["independent_review"] = {"type": "boolean", "default": False,
++            "description": "独立审查专用：创建新会话，只读复核；失败不复用历史对话。"}
++
++
++def _mode(args):
++    mode = args.get("result_mode", "summary")
++    if mode not in ("summary", "full"):
++        raise ValueError("result_mode 必须是 summary 或 full")
++    return mode
++
++
++def _report(meta, mode):
++    """Read only the declared task's own regular report. A summary is never an acceptance verdict."""
++    tid = str(meta.get("task_id") or "")
++    root = Path(meta.get("dir") or "")
++    path = Path(meta.get("result_path") or "")
++    missing = {"result_path": None, "summary": None, "evidence_available": False}
++    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}(?:-[0-9]{2})?", tid) or not root.is_absolute() or not path.is_absolute():
++        return missing
++    try:
++        expected = root.resolve(strict=True) / ".gemini-task" / tid / "result.md"
++        if path.resolve(strict=True) != expected or path.is_symlink():
++            return missing
++        fd = os.open(expected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++        with os.fdopen(fd, "rb") as f:
++            st = os.fstat(f.fileno())
++            if not stat.S_ISREG(st.st_mode) or not st.st_size or st.st_nlink != 1:
++                return missing
++            if mode == "full":
++                return {"result_path": str(expected), "result": f.read().decode("utf-8", "replace")}
++            head = f.read(4096).decode("utf-8", "replace")
++            f.seek(max(0, st.st_size - 2048))
++            tail = f.read(2048).decode("utf-8", "replace").strip()
++            done = bool(tail) and tail.splitlines()[-1].strip("`*_ \t\r") == "DONE"
++            summary = head.split("\n---", 1)[0].strip()
++            if summary.endswith("\nDONE"):
++                summary = summary[:-5].strip()
++            return {"result_path": str(expected), "summary": summary[:600],
++                    "evidence_available": True, "done_marker": done,
++                    "summary_truncated": len(summary) > 600 or (st.st_size > 4096 and "\n---" not in head)}
++    except (OSError, ValueError, RuntimeError):
++        return missing
++
++
++def _receipt(meta, mode, status, error=""):
++    payload = {"status": status, "task_id": meta.get("task_id") or "", "conv_id": meta.get("conv_id") or "",
++               "exit_code": meta.get("exit_code"), "result_mode": mode}
++    if meta.get("model_tier"):
++        payload["model_tier"] = meta["model_tier"]
++    if meta.get("dispatch_mode") == "independent_review":
++        payload["independent_review"] = True
++    if status in ("queued", "dispatching", "running") and meta.get("app_state") == "needs_attention":
++        payload["status"] = "needs_attention"
++    if status in ("done", "failed", "error", "cancelled", "timeout", "exited") or mode == "full":
++        payload.update(_report(meta, mode))
++    if mode == "full":
++        payload.update({key: meta.get(key) for key in ("pid", "elapsed_sec", "dir")})
++    if error:
++        payload["error"] = error if mode == "full" else error[-320:]
++    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
+ 
+ 
+ def _cleanup_old_files(folder: Path, max_age_sec: float = BRIEF_TTL_SECONDS) -> None:
+@@ -282,7 +351,19 @@
+     background: bool = False,
+     wait_seconds: float = DEFAULT_WAIT_SECONDS,
+     model: str = "",
++    result_mode: str = "summary",
++    independent_review: bool = False,
+ ) -> dict:
++    if not isinstance(independent_review, bool) or (independent_review and conv_id):
++        raise ValueError("独立审查只能使用新的 dispatch")
++    if result_mode == "summary" and len(brief_text) > 1200:
++        raise ValueError("请精简任务书至 1200 字以内；长材料请传路径，不能截断限制")
++    if independent_review:
++        brief_text = "独立只读审查：只核验已有产物和测试证据，不修改业务文件，只写本任务报告。\n" + brief_text
++    if result_mode == "summary":
++        brief_text += ("\n\n交付约定（不得扩大用户授权）：依据任务范围自行调研、实施或返工、测试和自检；只读任务仅检查。"
++                       "result.md 开头不超过 400 字，写状态（PASS/FAIL/BLOCKED/partial）、产物路径、实测结果、未验证项。"
++                       "另起一行写 --- 后放完整依据和检查日志路径，末行 DONE。不得代替主会话最终验收。")
+     briefs_dir = STATE_DIR / "mcp-briefs"
+     logs_dir = STATE_DIR / "mcp-logs"
+     briefs_dir.mkdir(parents=True, exist_ok=True)
+@@ -297,6 +378,8 @@
+     log_path = logs_dir / f"run-{stamp}.log"
+ 
+     cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
++    if independent_review:
++        cmd.append("--independent-review")
+     if conv_id:
+         cmd.extend(["--conv-id", conv_id])
+     if (model or "").strip():
+@@ -321,6 +404,12 @@
+     effective_wait = BACKGROUND_PROBE_SECONDS if background else min(max(0.1, float(wait_seconds)), MAX_SYNC_WAIT_SECONDS)
+     deadline = time.monotonic() + effective_wait
+     rc: int | None = None
++    next_check = time.monotonic() + 5
++    def current_task():
++        meta = _find_task_by_pid(proc.pid)
++        if meta.get("brief_src") and meta["brief_src"] != str(brief_path):
++            return {}
++        return meta
+     while True:
+         rc = proc.poll()
+         if rc is not None:
+@@ -328,9 +417,14 @@
+         remaining = deadline - time.monotonic()
+         if remaining <= 0:
+             break
++        if time.monotonic() >= next_check:
++            sample = current_task()
++            if sample.get("brief_src") == str(brief_path) and sample.get("app_state") == "needs_attention":
++                break
++            next_check = time.monotonic() + 5
+         time.sleep(min(0.25, remaining))
+ 
+-    task_meta = _find_task_by_pid(proc.pid)
++    task_meta = current_task()
+     if rc is None:
+         # 仍在后台运行：短暂探测一次已落盘的 task_id/conv_id，若探测期间已退出则直接转入完成/报错分支
+         if not task_meta:
+@@ -339,7 +433,7 @@
+                 rc = proc.poll()
+                 if rc is not None:
+                     break
+-                task_meta = _find_task_by_pid(proc.pid)
++                task_meta = current_task()
+                 if task_meta:
+                     break
+                 time.sleep(0.05)
+@@ -348,8 +442,13 @@
+ 
+     if rc is None:
+         threading.Thread(target=_reap_detached_proc, args=(proc, out_path), daemon=True).start()
+-        reason = "任务仍在运行。保留原 task_id 等待终态，勿重派或频繁查询。终态后再调用 status 取结果。"
++        if task_meta.get("app_state") == "needs_attention":
++            return _receipt(task_meta, result_mode, "running")
++        reason = "只启动一次本地等待器。转后台后停止本轮，等完成消息；禁止定时查询或重派。"
+         payload = _build_running_payload(proc.pid, task_meta, conv_id, log_path, reason)
++        if result_mode == "summary":
++            payload.pop("log_path", None)
++            payload.pop("result_path", None)
+         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
+ 
+     # 进程已结束：清理临时 brief 与 stdout 暂存并读取结果
+@@ -363,7 +462,9 @@
+ 
+     if rc != 0:
+         err = stderr_text or stdout_text or f"exit {rc}"
+-        return {"isError": True, "content": [{"type": "text", "text": f"执行失败 (exit {rc}): {err}"}]}
++        failure = dict(task_meta, exit_code=rc)
++        status = failure.get("status") if failure.get("status") in ("failed", "error", "timeout", "cancelled") else "failed"
++        return {"isError": True, **_receipt(failure, result_mode, status, str(failure.get("error") or err))}
+ 
+     # stdout 与 stderr 已分离，优先取 stdout 最后一行，再回退 task_meta.result_path，彻底不受 stderr 提示日志干扰
+     result_path = ""
+@@ -374,39 +475,27 @@
+     if not result_path:
+         result_path = str(task_meta.get("result_path") or "")
+ 
+-    result_text = _read_text_safe(result_path)
+-    found_cid = conv_id or str(task_meta.get("conv_id") or "") or _find_conv_id_for_result(result_path)
+-    payload = {
+-        "status": "done",
+-        "task_id": str(task_meta.get("task_id") or ""),
+-        "result_path": result_path,
+-        "conv_id": found_cid,
+-        "result": result_text,
+-    }
+-    if task_meta.get("model_tier"):
+-        payload["model_tier"] = str(task_meta["model_tier"])
+-    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
++    meta = dict(task_meta, result_path=result_path, dir=project_dir,
++                conv_id=conv_id or task_meta.get("conv_id") or _find_conv_id_for_result(result_path))
++    return _receipt(meta, result_mode, "done")
+ 
+ 
+ def _find_task_by_id(tid: str) -> dict:
+     tasks_dir = STATE_DIR / "tasks"
+     if not tasks_dir.is_dir() or not tid:
+         return {}
+-    exact = tasks_dir / f"{tid}.json"
+-    if exact.is_file():
+-        return _read_json_safe(exact)
+-    for path in sorted(tasks_dir.glob(f"{tid}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+-        data = _read_json_safe(path)
+-        if str(data.get("task_id") or "") == tid:
+-            return data
+-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+-        data = _read_json_safe(path)
+-        if str(data.get("task_id") or "") == tid or str(data.get("pid") or "") == tid:
+-            return data
+-    return {}
+-
+-
+-def _run_status(show_all: bool = False, task_id: str = "") -> dict:
++    if re.fullmatch(r"[1-9][0-9]{0,9}", tid):
++        return _find_task_by_pid(int(tid))
++    if not re.fullmatch(r"[0-9]{8}-[0-9]{6}(?:-[0-9]{2})?", tid):
++        return {}
++    matches = [p for p in tasks_dir.glob(f"{tid}*.json") if re.fullmatch(rf"{tid}(?:-[0-9]+)?\.json", p.name)]
++    if len(matches) != 1 or matches[0].is_symlink():
++        return {}
++    data = _read_json_safe(matches[0])
++    return data if data.get("task_id") == tid else {}
++
++
++def _run_status(show_all: bool = False, task_id: str = "", result_mode: str = "summary") -> dict:
+     tid = (task_id or "").strip()
+     if tid:
+         meta = _find_task_by_id(tid)
+@@ -429,23 +518,7 @@
+             if status_val in ("queued", "dispatching", "running"):
+                 status_val = "exited"
+                 error_val = error_val or "轮询进程已异常退出"
+-        result_path = str(meta.get("result_path") or "")
+-        result_text = _read_text_safe(result_path)
+-        payload = {
+-            "task_id": str(meta.get("task_id") or tid),
+-            "status": status_val,
+-            "conv_id": meta.get("conv_id") or "",
+-            "dir": meta.get("dir") or "",
+-            "pid": meta.get("pid"),
+-            "elapsed_sec": meta.get("elapsed_sec"),
+-            "error": error_val,
+-            "exit_code": meta.get("exit_code"),
+-            "result_path": result_path,
+-            "result": result_text,
+-        }
+-        if meta.get("model_tier"):
+-            payload["model_tier"] = str(meta["model_tier"])
+-        return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
++        return _receipt(meta, result_mode, status_val, error_val)
+ 
+     cmd = [str(CLI_BIN), "status"]
+     if show_all:
+@@ -490,14 +563,19 @@
+         else:
+             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: arguments must be an object"}}
+         try:
++            mode = _mode(args)
++            if args.get("independent_review") and (name != "dispatch" or args.get("conv_id")):
++                raise ValueError("独立审查必须用 dispatch，且不能指定旧会话")
+             if name == "dispatch":
+                 res = _run_dispatch(
+                     _require_str_arg(args, "dir"),
+                     _require_str_arg(args, "brief_text"),
+                     _resolve_timeout_minutes(args),
++                    independent_review=args.get("independent_review", False),
+                     background=bool(args.get("background", False)),
+                     wait_seconds=_resolve_wait_seconds(args),
+                     model=str(args.get("model") or ""),
++                    result_mode=mode,
+                 )
+             elif name == "followup":
+                 res = _run_dispatch(
+@@ -508,11 +586,13 @@
+                     background=bool(args.get("background", False)),
+                     wait_seconds=_resolve_wait_seconds(args),
+                     model=str(args.get("model") or ""),
++                    result_mode=mode,
+                 )
+             elif name == "status":
+                 res = _run_status(
+                     bool(args.get("all", False)),
+                     task_id=str(args.get("task_id") or ""),
++                    result_mode=mode,
+                 )
+             else:
+                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}

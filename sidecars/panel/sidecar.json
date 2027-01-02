@@ -3,7 +3,7 @@
   "args": ["server.mjs"],
   "restart_policy": "on-failure",
   "display_name": "Gemini 客户端控制台",
-  "description": "只读查看 GeminiDock 最近任务、设置默认请求模型与自动委派提示（仅注入提示），并手动运行环境诊断。",
+  "description": "查看 GeminiDock 任务状态，持续等待长任务到终态，按任务条件提示主 Agent 直接 dispatch，并手动运行环境诊断。",
   "has_web_ui": true,
   "ui_config": {
     "display_name": "Gemini 客户端控制台",

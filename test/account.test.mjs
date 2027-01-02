@@ -124,6 +124,63 @@ test("syncAccount: first run records the alias; a later change resets the pool a
   }
 });
 
+test("resetPoolForAccountChange preserves unknown pool metadata and never mutates when backup fails", async () => {
+  const s = await tmpRoot();
+  try {
+    const original = {
+      version: 7,
+      otherMetadata: { retained: true },
+      conversations: {
+        target: { status: "idle", busy_pid: 0, mount_dir: s.ws, custom: "preserve" },
+        outside: { status: "idle", busy_pid: 0, mount_dir: s.other },
+        liveBusy: { status: "busy", busy_pid: 4242, mount_dir: s.ws }
+      }
+    };
+    await fs.writeFile(path.join(s.stateDir, "conv_pool.json"), JSON.stringify(original));
+    await fs.mkdir(s.dataDir, { recursive: true });
+    await fs.rm(s.dataDir, { recursive: true });
+    await fs.writeFile(s.dataDir, "not a directory");
+
+    const failed = await resetPoolForAccountChange({
+      dataDir: s.dataDir,
+      stateDir: s.stateDir,
+      onlyWorkspaces: [s.ws],
+      now: () => 1700000000000,
+      isPidAlive: (pid) => pid === 4242
+    });
+    assert.equal(failed.reset, false);
+    assert.equal(failed.reason, "backup_failed");
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8")), original);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("syncAccount rejects a force reset without an explicit workspace scope", async () => {
+  const s = await tmpRoot();
+  try {
+    await writePool(s.stateDir, {
+      a: { status: "idle", busy_pid: 0, mount_dir: s.ws },
+      b: { status: "idle", busy_pid: 0, mount_dir: s.other }
+    });
+    const res = await syncAccount({
+      dataDir: s.dataDir,
+      stateDir: s.stateDir,
+      workspaces: [],
+      home: s.home,
+      env: {},
+      forceReset: true,
+      prepare: async () => ({ action: "stub" }),
+      aliasOverride: null
+    });
+    assert.equal(res.poolReset.reset, false);
+    assert.equal(res.poolReset.reason, "workspace_required");
+    assert.deepEqual(Object.keys(JSON.parse(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8")).conversations), ["a", "b"]);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
 test("syncAccount forceReset only clears the given workspaces", async () => {
   const s = await tmpRoot();
   try {
@@ -147,6 +204,215 @@ test("syncAccount forceReset only clears the given workspaces", async () => {
     const pool = JSON.parse(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8"));
     assert.deepEqual(Object.keys(pool.conversations), ["b"]);
   } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+for (const reason of ["backup_failed", "pool_write_failed", "pool_corrupt", "pool_invalid", "pool_unreadable", "pool_changed"]) {
+  test(`syncAccount stops before prepare and retains the previous alias on ${reason}`, async (t) => {
+    const s = await tmpRoot();
+    try {
+      await fs.mkdir(s.dataDir, { recursive: true });
+      await fs.writeFile(path.join(s.dataDir, "account-state.json"), JSON.stringify({ alias: "old" }));
+      await writePool(s.stateDir, { old: { status: "idle", mount_dir: s.ws } });
+      const poolPath = path.join(s.stateDir, "conv_pool.json");
+      const original = await fs.readFile(poolPath, "utf8");
+      let externalPool;
+      if (reason === "pool_corrupt") await fs.writeFile(poolPath, "{broken");
+      if (reason === "pool_invalid") await fs.writeFile(poolPath, JSON.stringify({ conversations: [] }));
+      if (reason === "pool_unreadable") {
+        await fs.unlink(poolPath);
+        await fs.mkdir(poolPath);
+      }
+      if (reason === "backup_failed") {
+        const open = fs.open;
+        t.mock.method(fs, "open", async (file, ...args) => {
+          if (String(file).startsWith(path.join(s.dataDir, "pool-backup-"))) throw new Error("backup refused");
+          return open(file, ...args);
+        });
+      }
+      if (reason === "pool_write_failed") {
+        const rename = fs.rename;
+        t.mock.method(fs, "rename", async (from, to) => {
+          if (to === poolPath) throw new Error("pool rename refused");
+          return rename(from, to);
+        });
+      }
+      if (reason === "pool_changed") {
+        const writeFile = fs.writeFile;
+        externalPool = JSON.stringify({ conversations: { external: { status: "busy", busy_pid: 4242, mount_dir: s.ws } } });
+        t.mock.method(fs, "writeFile", async (file, ...args) => {
+          const result = await writeFile(file, ...args);
+          if (path.basename(String(file)).startsWith(".conv_pool.json.")) await writeFile(poolPath, externalPool);
+          return result;
+        });
+      }
+      let prepares = 0;
+      const res = await syncAccount({ ...s, aliasOverride: "new", workspaces: [s.ws], prepare: async () => { prepares++; } });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, reason);
+      assert.equal(res.poolReset.reason, reason);
+      assert.equal(res.prepared, null);
+      assert.equal(prepares, 0);
+      assert.equal((await readAccountState(s.dataDir)).alias, "old");
+      if (["backup_failed", "pool_write_failed"].includes(reason)) assert.equal(await fs.readFile(poolPath, "utf8"), original);
+      if (reason === "pool_changed") assert.equal(await fs.readFile(poolPath, "utf8"), externalPool);
+    } finally {
+      t.mock.restoreAll();
+      await fs.rm(s.root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("syncAccount returns account-state write failures and retries before preparing", async (t) => {
+  const s = await tmpRoot();
+  try {
+    await fs.mkdir(s.dataDir, { recursive: true });
+    const statePath = path.join(s.dataDir, "account-state.json");
+    await fs.writeFile(statePath, JSON.stringify({ alias: "old" }));
+    await writePool(s.stateDir, { a: { status: "idle", mount_dir: s.ws } });
+    const rename = fs.rename;
+    const failure = t.mock.method(fs, "rename", async (from, to) => {
+      if (to === statePath) throw new Error("state rename refused");
+      return rename(from, to);
+    });
+    let prepares = 0;
+    const opts = { ...s, aliasOverride: "new", workspaces: [s.ws], prepare: async () => { prepares++; return { action: "spawned" }; } };
+    const failed = await syncAccount(opts);
+    assert.equal(failed.ok, false);
+    assert.equal(failed.error, "account_state_write_failed");
+    assert.equal(failed.poolReset.reset, true);
+    assert.equal(prepares, 0);
+    assert.equal((await readAccountState(s.dataDir)).alias, "old");
+    failure.mock.restore();
+    const retry = await syncAccount(opts);
+    assert.equal(retry.ok, true);
+    assert.equal(retry.changed, true);
+    assert.equal(prepares, 1);
+    assert.equal((await readAccountState(s.dataDir)).alias, "new");
+  } finally {
+    t.mock.restoreAll();
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("syncAccount records a first alias and permits an account switch without an existing pool", async () => {
+  const s = await tmpRoot();
+  try {
+    let prepares = 0;
+    const opts = { ...s, workspaces: [s.ws], prepare: async () => { prepares++; return { action: "stub" }; } };
+    assert.equal((await syncAccount({ ...opts, aliasOverride: "old" })).ok, true);
+    const res = await syncAccount({ ...opts, aliasOverride: "new" });
+    assert.equal(res.ok, true);
+    assert.equal(res.poolReset.reason, "no_pool");
+    assert.equal(prepares, 2);
+    assert.equal((await readAccountState(s.dataDir)).alias, "new");
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("manual rebuild still requires a workspace when the account changed", async () => {
+  const s = await tmpRoot();
+  try {
+    await fs.mkdir(s.dataDir, { recursive: true });
+    await fs.writeFile(path.join(s.dataDir, "account-state.json"), JSON.stringify({ alias: "old" }));
+    await writePool(s.stateDir, { a: { status: "idle", mount_dir: s.ws } });
+    let prepares = 0;
+    const res = await syncAccount({ ...s, aliasOverride: "new", forceReset: true, onlyWorkspaces: [null, " "], workspaces: [s.ws], prepare: async () => { prepares++; } });
+    assert.equal(res.error, "workspace_required");
+    assert.equal(prepares, 0);
+    assert.equal((await readAccountState(s.dataDir)).alias, "old");
+    assert.deepEqual(Object.keys(JSON.parse(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8")).conversations), ["a"]);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("backup name collisions preserve an existing backup and the pool", async () => {
+  const s = await tmpRoot();
+  try {
+    await writePool(s.stateDir, { a: { status: "idle", mount_dir: s.ws } });
+    const opts = { ...s, now: () => 1700000000000, backupToken: "fixed" };
+    const first = await resetPoolForAccountChange(opts);
+    const backupPath = path.join(s.dataDir, first.backup);
+    const originalBackup = await fs.readFile(backupPath, "utf8");
+    await writePool(s.stateDir, { b: { status: "idle", mount_dir: s.other } });
+    const originalPool = await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8");
+    const collision = await resetPoolForAccountChange(opts);
+    assert.equal(collision.reason, "backup_failed");
+    assert.equal(await fs.readFile(backupPath, "utf8"), originalBackup);
+    assert.equal(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8"), originalPool);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent syncAccount calls remain serialized and perform only one account reset", async () => {
+  const s = await tmpRoot();
+  try {
+    await fs.mkdir(s.dataDir, { recursive: true });
+    await fs.writeFile(path.join(s.dataDir, "account-state.json"), JSON.stringify({ alias: "old" }));
+    await writePool(s.stateDir, { a: { status: "idle", mount_dir: s.ws }, live: { status: "busy", busy_pid: 4242, mount_dir: s.other } });
+    let active = 0;
+    let maximum = 0;
+    const opts = { ...s, aliasOverride: "new", workspaces: [s.ws], isPidAlive: () => true, prepare: async () => {
+      maximum = Math.max(maximum, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active--;
+      return { action: "stub" };
+    } };
+    const results = await Promise.all(Array.from({ length: 6 }, () => syncAccount(opts)));
+    assert.equal(maximum, 1);
+    assert.ok(results.every((res) => res.ok));
+    assert.equal(results.filter((res) => res.changed).length, 1);
+    assert.equal(results.filter((res) => res.poolReset.reset).length, 1);
+    assert.equal((await fs.readdir(s.dataDir)).filter((name) => name.startsWith("pool-backup-")).length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8")).conversations), ["live"]);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("first alias write failure is returned before preparing and is recoverable", async () => {
+  const s = await tmpRoot();
+  try {
+    const statePath = path.join(s.dataDir, "account-state.json");
+    await fs.mkdir(statePath, { recursive: true });
+    let prepares = 0;
+    const opts = { ...s, workspaces: [s.ws], aliasOverride: "first", prepare: async () => { prepares++; return { action: "stub" }; } };
+    const failed = await syncAccount(opts);
+    assert.equal(failed.error, "account_state_write_failed");
+    assert.equal(failed.changed, false);
+    assert.equal(prepares, 0);
+    await fs.rmdir(statePath);
+    assert.equal((await syncAccount(opts)).ok, true);
+    assert.equal((await readAccountState(s.dataDir)).alias, "first");
+    assert.equal(prepares, 1);
+  } finally {
+    await fs.rm(s.root, { recursive: true, force: true });
+  }
+});
+
+test("backup failure after creation removes only this attempt's partial backup", async (t) => {
+  const s = await tmpRoot();
+  try {
+    await writePool(s.stateDir, { a: { status: "idle", mount_dir: s.ws } });
+    const original = await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8");
+    const open = fs.open;
+    t.mock.method(fs, "open", async (file, ...args) => {
+      const handle = await open(file, ...args);
+      if (String(file).startsWith(path.join(s.dataDir, "pool-backup-"))) {
+        t.mock.method(handle, "sync", async () => { throw new Error("backup sync failed"); });
+      }
+      return handle;
+    });
+    const res = await resetPoolForAccountChange({ ...s, backupToken: "partial" });
+    assert.equal(res.reason, "backup_failed");
+    assert.deepEqual(await fs.readdir(s.dataDir), []);
+    assert.equal(await fs.readFile(path.join(s.stateDir, "conv_pool.json"), "utf8"), original);
+  } finally {
+    t.mock.restoreAll();
     await fs.rm(s.root, { recursive: true, force: true });
   }
 });
